@@ -496,12 +496,16 @@ static void XRC_CC m_frame_wait(XCtx *c) {
  *       CP - cost) is free; any other value appearing there (a set: 00b69260, 00b73480; a loaded save; a new record,
  *       00b71660) is taken as the real CP. Off: each one's real CP back. (Off, the game keeps its CP itself. A save
  *       made while on holds 999,999.)
- * XRC_BOOST_SPEED=2|4|8 / _STATS=1 / _GIL=1 / _ONE_HIT=1 / _CP=1: the start states (tests; the launcher writes only
+ *   F9  CP multiplier 1x -> 2x -> 4x -> 8x -> 1x: the CP a battle gives (bst_rewards, below).
+ *   F10 item drops: default -> 100% common -> 100% rare -> default: each defeated enemy's drop (bst_drop_entry, below).
+ * XRC_BOOST_SPEED=2|4|8 / _STATS=1 / _GIL=1 / _ONE_HIT=1 / _CP=1 / _CPX=2|4|8 / _DROPS=common|rare: the start states (tests; the launcher writes only
  * XRC_BOOST). Tools builds: XRC_BOOST_LOG=1 (each HP change, the parameter recomputes, the step each 600th, the CP
  * changes), XRC_BOOST_FROM=N (the game speed only from logic update N on), XRC_BOOST_KEYS=N:M,.. (at logic update N the
- * keys of mask M pressed: 1 F1, 2 F2, 4 F3, 8 F4, 16 F8 -- tests without a keyboard; 32: 100 CP given to all, 64: 500 gil added), XRC_BOOST_PROBE=1 (the party's
+ * keys of mask M pressed: 1 F1, 2 F2, 4 F3, 8 F4, 16 F8, 32 F9, 64 F10 -- tests without a keyboard; 128: 100 CP given to all, 256: 500 gil added), XRC_BOOST_PROBE=1 (the party's
  * characters and what points to them) */
 static int bst_ready, bst_keys, bst_speed = 1, bst_stats, bst_gil, bst_one_hit, bst_cp, bst_log, bst_probe, bst_rescale;
+static int bst_cpx = 1, bst_drops; /* (F9 the CP multiplier 1, 2, 4, 8; F10 item drops 0 the game's, 1 every common one, 2 every rare one) */
+static const char *bst_drops_name(void) { return bst_drops == 1 ? "100% common" : bst_drops == 2 ? "100% rare" : "default"; }
 static unsigned bst_from, bst_nkey, bst_key_at[16], bst_key_mask[16];
 static u32 bst_gil_real, bst_gil_have;
 #define BST_CHR 32
@@ -521,6 +525,8 @@ static void bst_read(void) {
 	bst_gil = (e = xrc_getenv("XRC_BOOST_GIL")) != 0 && e[0] == '1';
 	bst_one_hit = (e = xrc_getenv("XRC_BOOST_ONE_HIT")) != 0 && e[0] == '1';
 	bst_cp = (e = xrc_getenv("XRC_BOOST_CP")) != 0 && e[0] == '1';
+	if ((e = xrc_getenv("XRC_BOOST_CPX")) != 0 && (atoi(e) == 2 || atoi(e) == 4 || atoi(e) == 8)) bst_cpx = atoi(e);
+	if ((e = xrc_getenv("XRC_BOOST_DROPS")) != 0) bst_drops = !strcmp(e, "common") ? 1 : !strcmp(e, "rare") ? 2 : 0;
 	bst_log = xrc_tool_env("XRC_BOOST_LOG") != 0;
 	bst_probe = xrc_tool_env("XRC_BOOST_PROBE") != 0;
 	if ((e = xrc_tool_env("XRC_BOOST_FROM")) != 0) bst_from = (unsigned)atoi(e);
@@ -532,9 +538,9 @@ static void bst_read(void) {
 			bst_key_mask[bst_nkey++] = (unsigned)strtoul(end + 1, &end, 10);
 			e = *end == ',' ? end + 1 : end;
 		}
-	if (bst_keys || bst_speed > 1 || bst_stats || bst_gil || bst_one_hit || bst_cp)
-		xrc_log("xrc: boosters%s: game speed %d00%%%s%s%s%s\n", bst_keys ? " (F1-F4, F8)" : "", bst_speed, bst_stats ? ", max stats" : "",
-		        bst_gil ? ", max gil" : "", bst_one_hit ? ", one-hit kills" : "", bst_cp ? ", max CP" : "");
+	if (bst_keys || bst_speed > 1 || bst_stats || bst_gil || bst_one_hit || bst_cp || bst_cpx > 1 || bst_drops)
+		xrc_log("xrc: boosters%s: game speed %d00%%%s%s%s%s, CP x%d, item drops %s\n", bst_keys ? " (F1-F4, F8-F10)" : "", bst_speed, bst_stats ? ", max stats" : "",
+		        bst_gil ? ", max gil" : "", bst_one_hit ? ", one-hit kills" : "", bst_cp ? ", max CP" : "", bst_cpx, bst_drops_name());
 	bst_ready = 1;
 }
 /* a battle character's side (+0x270 bits 12..15, signed) and party slot (bits 4..7, signed; -1: none), as the game takes them */
@@ -543,8 +549,8 @@ static int bst_slot(u32 ch) { return (s32)(M32(ch + 0x270) << 24) >> 28; }
 static int bst_party(u32 ch) { int s = bst_side(ch); return s == 0 || s == 3; }
 /* the states at the top left for ms (and in the log) */
 static void bst_osd(int ms) {
-	char l[6][32];
-	const char *p[6];
+	char l[8][32];
+	const char *p[8];
 	int k;
 	snprintf(l[0], sizeof l[0], "BOOSTERS");
 	snprintf(l[1], sizeof l[1], "%cF1 SPEED %dX", bst_speed > 1 ? '+' : '-', bst_speed);
@@ -552,10 +558,54 @@ static void bst_osd(int ms) {
 	snprintf(l[3], sizeof l[3], "%cF3 MAX GIL %s", bst_gil ? '+' : '-', bst_gil ? "ON" : "OFF");
 	snprintf(l[4], sizeof l[4], "%cF4 ONE-HIT KILLS %s", bst_one_hit ? '+' : '-', bst_one_hit ? "ON" : "OFF");
 	snprintf(l[5], sizeof l[5], "%cF8 MAX CP %s", bst_cp ? '+' : '-', bst_cp ? "ON" : "OFF");
-	for (k = 0; k < 6; k++) p[k] = l[k];
-	xrc_osd_show(p, 6, ms);
-	xrc_log("xrc: boosters: speed %dx, max stats %s, max gil %s, one-hit kills %s, max CP %s\n", bst_speed, bst_stats ? "on" : "off",
-	        bst_gil ? "on" : "off", bst_one_hit ? "on" : "off", bst_cp ? "on" : "off");
+	snprintf(l[6], sizeof l[6], "%cF9 CP MULTIPLIER %dX", bst_cpx > 1 ? '+' : '-', bst_cpx);
+	snprintf(l[7], sizeof l[7], "%cF10 ITEM DROPS %s", bst_drops ? '+' : '-', bst_drops == 1 ? "100% COMMON" : bst_drops == 2 ? "100% RARE" : "DEFAULT");
+	for (k = 0; k < 8; k++) p[k] = l[k];
+	xrc_osd_show(p, 8, ms);
+	xrc_log("xrc: boosters: speed %dx, max stats %s, max gil %s, one-hit kills %s, max CP %s, CP x%d, item drops %s\n", bst_speed, bst_stats ? "on" : "off",
+	        bst_gil ? "on" : "off", bst_one_hit ? "on" : "off", bst_cp ? "on" : "off", bst_cpx, bst_drops_name());
+}
+/* F9, the CP multiplier: a battle's rewards summed up (00b40e90(out), cdecl, 1: there are some) -- the records of
+ * [0282b060] (count +0x2c, 0x208 bytes each from +0x30; CP at +0x24, the items at +0x3c / +0x40) added into out -- get
+ * their CP (out + 0x24) x N. The battle's end (004f94f0: 00b26840, CP to every character) and the results screen read
+ * them through here, so the CP shown is the CP given (as the Growth Egg's, already in the records) */
+static void XRC_CC bst_rewards(XCtx *c) {
+	static XFn orig;
+	u32 out = M32(c->esp + 4);
+	if (!orig) orig = xrc_translation_of(0x00b40e90u);
+	bst_read();
+	orig(c);
+	if (bst_cpx > 1 && c->eax) {
+		s64 v = (s64)(s32)M32(out + 0x24) * bst_cpx;
+		if (bst_log) xrc_log("xrc: boost: battle CP %d x %d\n", (s32)M32(out + 0x24), bst_cpx);
+		M32(out + 0x24) = (u32)(v > 99999999 ? 99999999 : v < 0 ? 0 : v);
+	}
+}
+/* F10, item drops: the battle's end rolls each defeated enemy's drops in 004f9e80 (thiscall, the results; ret 4): the
+ * rare slot (1) first, the common one (0) only when the rare did not drop -- one item an enemy at most. A slot's entry
+ * comes from 00b34e90(out, slot) (thiscall on the enemy's spec, ret 8; out: the item id, +0x10 the chance in 1/100 %,
+ * +0x12 the count, +0x13 flags): chance 0 never drops, 10000 or more always does (no roll, no star-rating or accessory
+ * factor), an empty id is passed over. Only while 004f9e80 runs (bst_in_drops: Libra and the menus read 00b34e90 too)
+ * the chances become: 100% common -- rare 0, common 10000; 100% rare -- both 10000 (the rare one drops; an enemy with no
+ * rare item gives its common one). The battle's own extra item (DatabaseBattleScene, 00b42870) is left as it is */
+static int bst_in_drops;
+static void XRC_CC bst_drop_roll(XCtx *c) {
+	static XFn orig;
+	if (!orig) orig = xrc_translation_of(0x004f9e80u);
+	bst_read();
+	bst_in_drops = bst_drops;
+	orig(c);
+	bst_in_drops = 0;
+}
+static void XRC_CC bst_drop_entry(XCtx *c) {
+	static XFn orig;
+	u32 out = M32(c->esp + 4), slot = M32(c->esp + 8);
+	int mode = bst_in_drops;
+	if (!orig) orig = xrc_translation_of(0x00b34e90u);
+	orig(c);
+	if (!mode || slot > 1) return;
+	if (bst_log) xrc_log("xrc: boost: drop slot %u (%.16s x%u): chance %u -> %u\n", slot, (const char *)(XM + out), (unsigned)M8(out + 0x12), (unsigned)M16(out + 0x10), mode == 1 && slot == 1 ? 0u : 10000u);
+	M16(out + 0x10) = (u16)(mode == 1 && slot == 1 ? 0 : 10000);
 }
 /* (tools, XRC_BOOST_PROBE: a new party character -- its vtable's first entries, and the globals in .data / .bss pointing
  * to it or to a block holding it near its start) */
@@ -720,14 +770,16 @@ static void XRC_CC bst_update(XCtx *c) {
 			if (p & 4u) bst_gil_set(!bst_gil);
 			if (p & 8u) bst_one_hit = !bst_one_hit;
 			if (p & 16u) bst_cp_set(!bst_cp);
-			if (p & 31u) bst_osd(3000);
-			if (p & 32u) { /* (tests, XRC_BOOST_KEYS mask 32: the game gives every character 100 CP -- 00b69450, as a battle's) */
+			if (p & 32u) bst_cpx = bst_cpx >= 8 ? 1 : bst_cpx * 2;
+			if (p & 64u) bst_drops = (bst_drops + 1) % 3;
+			if (p & 127u) bst_osd(3000);
+			if (p & 128u) { /* (tests, XRC_BOOST_KEYS mask 128: the game gives every character 100 CP -- 00b69450, as a battle's) */
 				u32 a = 100, eax = c->eax, ecx = c->ecx, edx = c->edx;
 				xrc_call_guest(c, 0x00b69450u, 1, &a);
 				c->eax = eax; c->ecx = ecx; c->edx = edx;
 				xrc_log("xrc: boost: test: 100 CP given to all\n");
 			}
-			if (p & 64u) { /* (tests, mask 64: the game adds 500 gil -- 00b6c620) */
+			if (p & 256u) { /* (tests, mask 256: the game adds 500 gil -- 00b6c620) */
 				u32 a = 500, eax = c->eax, ecx = c->ecx, edx = c->edx, b0 = M32(0x0282b230u);
 				xrc_call_guest(c, 0x00b6c620u, 1, &a);
 				c->eax = eax; c->ecx = ecx; c->edx = edx;
@@ -935,6 +987,9 @@ static void XRC_CC m_tree_visible(XCtx *c) {
 	{0x00b6ffd0u, bst_cp_add, "a character's CP + delta (Boosters: max CP keeps the real CP)"},                           \
 	{0x00b694e0u, bst_cp_spend, "CP spent in the Crystarium (Boosters: free with max CP)"},                               \
 	{0x00b6e600u, bst_load, "party data from a save (Boosters: the real gil and CP)"},                                    \
+	{0x00b40e90u, bst_rewards, "a battle's rewards summed up (Boosters: the CP multiplier)"},                               \
+	{0x004f9e80u, bst_drop_roll, "the battle's drops rolled (Boosters: item drops)"},                                          \
+	{0x00b34e90u, bst_drop_entry, "an enemy's drop entry (Boosters: item drops, its chance)"},                                   \
 	{0x0046e6b0u, bst_add_hp, "battle HP change (Boosters: one-hit kills)"},                                          \
 	{0x004b8270u, bst_param, "battle parameter recompute (Boosters: max stats)"},                                      \
 	{0x00f061e0u, m_tree_visible, "AABB tree visible objects (XRC_NEAR_DIST: every object near the camera listed)"},
