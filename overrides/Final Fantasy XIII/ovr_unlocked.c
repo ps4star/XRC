@@ -23,7 +23,7 @@ void XRC_CC xo_00c77820(XCtx *c) {
 	static XFn orig;
 	static int locked = -1;
 	if (!orig) orig = xrc_translation_of(0x00c77820u);
-	if (locked < 0) locked = getenv("XRC_LOCKED_INFLATE") != 0;
+	if (locked < 0) locked = xrc_getenv("XRC_LOCKED_INFLATE") != 0;
 	if (locked || !xrc_gil_held()) { orig(c); return; }
 	xrc_gil_release();
 	orig(c);

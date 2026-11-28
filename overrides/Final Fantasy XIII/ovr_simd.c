@@ -18,7 +18,7 @@
 
 static int fast_mode = -1; /* 0 ours, 1 ours checked against the translation, 2 the translation */
 static int mode_init(void) {
-	fast_mode = getenv("XRC_NO_FAST") ? 2 : xrc_tool_env("XRC_FAST_CHECK") ? 1 : 0;
+	fast_mode = xrc_getenv("XRC_NO_FAST") ? 2 : xrc_tool_env("XRC_FAST_CHECK") ? 1 : 0;
 	return fast_mode;
 }
 /* (inline, as the returns below: these run tens of thousands of times a frame, mostly for a few instructions of work) */
@@ -974,7 +974,7 @@ static inline void px_call(XCtx *c, u32 t, void *ic, u32 ra) { (void)ic; (void)r
  * it returns D3D_OK at once, as that method would -- most of the ~30k state calls of a battle frame */
 static int px_noskip = -1;
 static inline int px_hle(u32 dv) {
-	if (px_noskip < 0) px_noskip = getenv("XRC_NO_STATE_SKIP") != 0;
+	if (px_noskip < 0) px_noskip = xrc_getenv("XRC_NO_STATE_SKIP") != 0;
 	return !px_noskip && dv == the_dev && dv && M32(dv) == d3_ifaces[1]->vtable;
 }
 /* XRC_STATE_SKIP_STATS=1: calls and skips per proxy method, every 2^20 calls */
@@ -984,7 +984,7 @@ static void px_stat_(int k, int skip);
 static inline __attribute__((always_inline)) void px_stat(int k, int skip) { if (px_stats) px_stat_(k, skip); } /* (off: one test) */
 static void px_stat_(int k, int skip) {
 	static unsigned long long tot;
-	if (px_stats < 0) px_stats = getenv("XRC_STATE_SKIP_STATS") != 0;
+	if (px_stats < 0) px_stats = xrc_getenv("XRC_STATE_SKIP_STATS") != 0;
 	if (!px_stats) return;
 	px_n[k]++; px_sk[k] += (unsigned)skip;
 	if ((++tot & 0xfffff) == 0) {
@@ -1202,7 +1202,7 @@ void XRC_CC xo_00eac800(XCtx *c) {
 	u32 sp = c->esp, arg = M32(sp + 4), ebx = c->ebx, esi = c->esi, edi = c->edi, i, d, vt, real = 0, hle = 0, e = 0;
 	static int noskip = -1;
 	if (mode() == 2) { ORIG(0x00eac800u); orig(c); return; }
-	if (noskip < 0) noskip = getenv("XRC_NO_STREAM_SKIP") != 0;
+	if (noskip < 0) noskip = xrc_getenv("XRC_NO_STREAM_SKIP") != 0;
 	/* push ebx; push esi; push edi */
 	M32(sp - 4) = ebx; M32(sp - 8) = esi; M32(sp - 12) = edi;
 	d = M32(0x0283eac0u); vt = M32(d);
@@ -2187,7 +2187,7 @@ static int b_getter_kind(u32 t, s32 *d) {
 	unsigned h = (t >> 4) & 127u;
 	int k = 0;
 	if (bgk[h].t == t && t) { *d = bgk[h].d; return bgk[h].kind; }
-	if (b_gk_off < 0) b_gk_off = M8(0x00efec60u) != 0x55 || getenv("XRC_NO_GETTER_INLINE") != 0; /* (the guest image's code is readable) */
+	if (b_gk_off < 0) b_gk_off = M8(0x00efec60u) != 0x55 || xrc_getenv("XRC_NO_GETTER_INLINE") != 0; /* (the guest image's code is readable) */
 	*d = 0;
 	if (!b_gk_off && t >= 0x00401000u && t < 0x01100000u) {
 		u8 b0 = M8(t), b1 = M8(t + 1);

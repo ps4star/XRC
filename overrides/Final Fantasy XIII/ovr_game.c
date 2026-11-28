@@ -65,6 +65,72 @@ static unsigned long long vs_work; /* the main thread's work a frame, us (m_fram
                                     * 1/8; a frame counts as at most a period + 2 ms, so one hitch does not starve the next ones) */
 static int vs_in_wait;             /* the idle callback running in the frame wait: the budget applies (elsewhere the original) */
 static int vs_frame;               /* this frame released by vsync pacing (presented since the last one): the budget applies */
+/* Over 60 fps (2026-11-28; XRC_FPS=N, N > 60, or XRC_FPS=vsync: the display's refresh rate when it is over 60 -- the
+ * launcher's Frame Rate option): the game runs N logic updates a second, each a 1/N s step. The engine is made for any
+ * rate: its frame time (00e8d490) is the time between the pacer's last two releases in 1/300000 s units, rounded to
+ * whole ticks of 1/[pacer] s ([pacer] = 60.0: 5000 units), and the main loop (00e8a090) caps it, applies the pause and
+ * the time scale, and steps every update phase with it (00e8b910). At 120 fps the 1/60 tick rounding gave 0 or 5000
+ * by turns -- here (fps_step) the frame time is the releases' interval in ticks of 1/N s instead (2500 units at 120:
+ * a frame on time steps exactly 1/N s; one late, its whole ticks), so the game keeps the real time at any rate. The
+ * limiter releases frames at N a second (fl_rate: its period, the vsync pacing's display check, the idle budget). A
+ * game target under 60 (the pacer's [this + 4]: a scene asking 30) is still kept. XRC_FPS unset, 60 or less: 60 as
+ * always. */
+static int fl_mode = -1; /* XRC_FPS: 0 off (60), -2 the display's rate, else N */
+static int fl_rate(void) {
+	extern int xrc_display_hz;
+	if (fl_mode == -1) {
+		const char *e = xrc_getenv("XRC_FPS");
+		int n = e ? atoi(e) : 0;
+		fl_mode = 0;
+		if (e && (!strcmp(e, "vsync") || !strcmp(e, "max"))) fl_mode = -2;
+		else if (XRC_FRAME_LIMIT == 60 && n > 61) fl_mode = n > 360 ? 360 : n;
+		if (fl_mode) xrc_log("xrc: frame rate: over 60 -- %s (the logic steps 1/rate s a frame)\n", fl_mode == -2 ? "the display's refresh rate" : e);
+	}
+	if (!fl_mode || XRC_FRAME_LIMIT != 60) return XRC_FRAME_LIMIT;
+	if (fl_mode == -2) return xrc_display_hz > 61 ? (xrc_display_hz > 360 ? 360 : xrc_display_hz) : 60;
+	return fl_mode;
+}
+static unsigned long long fl_rel[2]; /* (the last two releases, xrc_qpc: the frame time over 60 fps) */
+static void fl_release(XCtx *c) {
+	fl_rel[1] = fl_rel[0]; fl_rel[0] = xrc_qpc();
+	xrc_call_guest(c, 0x00e8d3c0u, 0, 0);
+}
+/* 00e8d490 (thiscall (out)): the last frame's time, in 1/300000 s units -- over 60 fps, the releases' interval in whole
+ * 1/rate s ticks (at least one; at most a quarter second: the main loop caps it lower) */
+static void XRC_CC fps_step(XCtx *c) {
+	static XFn orig;
+	u32 out = M32(c->esp + 4);
+	int r;
+	if (!orig) orig = xrc_translation_of(0x00e8d490u);
+	orig(c); /* (its own: the ring's lock, the result -- kept at 60) */
+	if ((r = fl_rate()) > 61 && fl_rel[1] && fl_rel[0] > fl_rel[1]) {
+		double ticks = (double)(fl_rel[0] - fl_rel[1]) * (double)r / 1e7;
+		int n = (int)(ticks + 0.5);
+		if (n < 1) n = 1;
+		if (n > r / 4) n = r / 4;
+		M32(out) = (u32)((300000 * n + r / 2) / r);
+	}
+}
+/* 00ba7580 (thiscall (T *, R *, S *, float speed, float dt, float tmax), ret 0x18): a facial joint's blend toward its
+ * new pose -- t += speed each update, dt (in 1/30 s frames: 0.5005 at 60 fps) passed but not read: lip sync and the
+ * scripted expressions (00ba79b0, from 00ba9b60 / 00ba9e10) changed twice as fast at 120 fps, skipping their
+ * transitions (FF13Fix issue #3 -- the lip-sync timeline itself, 00ba4f60's +0x198, already goes by dt). Over 60 fps
+ * the speed is scaled by dt / 0.5005: the retail transition times at any rate (at 60 nothing changes). Not done: the
+ * gaze smoothing in 00ba4f60 (x 0.8 + target x 0.2 an update: a little quicker over 60) */
+static void XRC_CC fps_face(XCtx *c) {
+	static XFn orig;
+	float speed, dt;
+	if (!orig) orig = xrc_translation_of(0x00ba7580u);
+	if (fl_rate() > 61) {
+		memcpy(&speed, xrc_mem + c->esp + 0x10, 4);
+		memcpy(&dt, xrc_mem + c->esp + 0x14, 4);
+		if (dt > 0.0f && dt < 30.0f) {
+			speed *= dt * (1.0f / 0.5005f);
+			memcpy(xrc_mem + c->esp + 0x10, &speed, 4);
+		}
+	}
+	orig(c);
+}
 #endif
 static int idle_new;
 void xrc_idle_begin(void) { idle_new = 1; }
@@ -80,7 +146,7 @@ void XRC_CC xo_00e8d5a0(XCtx *c) {
 #ifndef XRC_NO_TOOLS
 	static int idiag = -1;
 	static unsigned long long id_us, id_calls, id_n, id_due0, id_at;
-	if (idiag < 0) idiag = getenv("XRC_HITCH_MS") != 0;
+	if (idiag < 0) idiag = xrc_getenv("XRC_HITCH_MS") != 0;
 #endif
 	if (idle_new || now - idle_last > 2000ull) {
 #ifndef XRC_NO_TOOLS
@@ -105,7 +171,7 @@ void XRC_CC xo_00e8d5a0(XCtx *c) {
 	if (vs_on && vs_in_wait && vs_frame) { /* (vsync pacing: due once the frame's slack is used -- the release, made at the wait's start, says nothing.
 	              * A frame that misses its refresh anyway -- the main thread's work alone a period or more: a slow machine --
 	              * has XRC_MIN_IDLE_MS, so loading never starves; one that fits keeps its refresh: half a ms at least) */
-		unsigned long long p = 1000000ull / XRC_FRAME_LIMIT, b = p > vs_work + 2000ull ? p - vs_work - 2000ull : 0;
+		unsigned long long p = 1000000ull / (unsigned long long)fl_rate(), b = p > vs_work + 2000ull ? p - vs_work - 2000ull : 0;
 		if (vs_work >= p) { if (b < min_us) b = min_us; }
 		else if (b < 500ull) b = 500ull;
 		c->eax = (c->eax & ~0xffu) | (now - idle_t0 >= b ? 1u : 0u);
@@ -131,20 +197,20 @@ static int vsync_pace(XCtx *c, u32 self, unsigned long long period, unsigned lon
 	extern int xrc_vk_vsync, xrc_display_hz;
 	unsigned long long now = xrc_qpc();
 	int why = 0;
-	if (env < 0) { const char *e = getenv("XRC_VSYNC_PACE"); env = !(e && e[0] == '0'); }
+	if (env < 0) { const char *e = xrc_getenv("XRC_VSYNC_PACE"); env = !(e && e[0] == '0'); }
 	if (seen_gen != xrc_swap_gen || seen_shown != xrc_swap_shown) { seen_gen = xrc_swap_gen; seen_shown = xrc_swap_shown; off = 0; win_at = 0; }
 	if (!env) why = 1;
 	else if (XRC_FRAME_LIMIT != 60) why = 2;
 	else if (!xrc_vk_vsync) why = 3;
-	else if (xrc_display_hz < 59 || xrc_display_hz > 61) why = 4;
-	else if (period > 10000000ull / 58ull) why = 5;
+	else if (xrc_display_hz < fl_rate() - 1 || xrc_display_hz > fl_rate() + 1) why = 4;
+	else if (period > 10000000ull / (unsigned long long)(fl_rate() - 2)) why = 5;
 	else if (off) why = 6;
 	vs_on = !why;
 	if (why != why_was) {
 		why_was = why;
 		if (!why) { extern int xrc_vk_present_wait; xrc_log("xrc: frame limiter: not holding frames -- the display's vsync paces them (FIFO, %s, %d Hz)\n", xrc_vk_present_wait ? "present wait" : "3 swap chain images", xrc_display_hz); }
 		else xrc_log("xrc: frame limiter: on (%s)\n", why == 1 ? "XRC_VSYNC_PACE=0" : why == 2 ? "a 30 fps limit" :
-		             why == 3 ? "no FIFO present with one frame queued at most, or the window not shown" : why == 4 ? "the display not at 60 Hz" :
+		             why == 3 ? "no FIFO present with one frame queued at most, or the window not shown" : why == 4 ? "the display not at the frame rate" :
 		             why == 5 ? "the game's own rate under 60" : "vsync not pacing the frames");
 	}
 	if (!vs_on) return 0;
@@ -164,13 +230,13 @@ static int vsync_pace(XCtx *c, u32 self, unsigned long long period, unsigned lon
 		if (win_at && now - win_at >= 5000000ull) {
 			double fps = (double)win_n * 1e7 / (double)(now - win_at);
 			win_at = 0;
-			if (fps > 66.0) {
+			if (fps > (double)fl_rate() * 1.1) {
 				off = 1;
 				xrc_log("xrc: frame limiter: %.0f fps with vsync -- it is not pacing the frames (a driver setting?): the limiter\n", fps);
 			}
 		}
 		*last_rel = now;
-		xrc_call_guest(c, 0x00e8d3c0u, 0, 0);
+		fl_release(c);
 		M32(self + 0x40) = 0;
 	}
 	return 1;
@@ -184,18 +250,18 @@ static void try_release(XCtx *c, u32 self) {
 	static unsigned long long last_rel;
 	static unsigned long long last_due; /* (locked: when the last frame was due on the exact 1/rate schedule) */
 	float fps;
-	unsigned long long period = 10000000ull / XRC_FRAME_LIMIT, now;
+	unsigned long long period = 10000000ull / (unsigned long long)fl_rate(), now;
 	static unsigned long long unlock_at = 1; /* (1: not read yet; 0: never) */
 	if (unlock_at == 1) {
 		const char *e = xrc_tool_env("XRC_UNLOCKED");
 		unlock_at = e ? xrc_now_us() + (unsigned long long)(atof(e) * 1e6) + 2 : 0;
 	}
 	memcpy(&fps, xrc_mem + self + 4, 4);
-	if (fps >= 1.0f && fps <= 1000.0f && (unsigned long long)(1e7 / fps) > period) period = (unsigned long long)(1e7 / fps);
+	if (fps >= 1.0f && fps <= 1000.0f && (fps < 59.0f || fl_rate() <= 61) && (unsigned long long)(1e7 / fps) > period) period = (unsigned long long)(1e7 / fps);
 	/* XRC_UNLOCKED=secs (tools builds): from secs on, no frame limit at all (and an immediate present, vk_d3d9.c) -- a
 	 * benchmark of what a frame costs (the game's logic steps by whole 1/60 s ticks: it may then run fast or slow) */
 	if (unlock_at && xrc_now_us() >= unlock_at) period = 0;
-	if (!said) { said = 1; fprintf(stderr, "xrc: XRC_FRAME_LIMIT: frames at up to %d fps, not snapped\n", XRC_FRAME_LIMIT); }
+	if (!said) { said = 1; fprintf(stderr, "xrc: XRC_FRAME_LIMIT: frames at up to %d fps, not snapped\n", fl_rate()); }
 	if (period && vsync_pace(c, self, period, &last_rel)) return;
 	/* locked to the display's refresh (vblank.c), when it runs at a whole multiple of the rate (60 Hz at 60, 120 at
 	 * 60 ...: every k-th vertical blank): each frame released at a vertical blank -- one clock, not two drifting
@@ -240,7 +306,7 @@ static void try_release(XCtx *c, u32 self) {
 			extern unsigned xrc_swap_gen;
 			unsigned long long now_q = xrc_qpc(), need = (unsigned long long)k;
 			int waiting = M32(self + 0x40) == 0xffffffffu, why = 0;
-			if (diag < 0) diag = getenv("XRC_HITCH_MS") != 0;
+			if (diag < 0) diag = xrc_getenv("XRC_HITCH_MS") != 0;
 			static unsigned long long lock_seen = ~0ull;
 			if (lock_seen != (unsigned long long)was_lock_n) { lock_seen = (unsigned long long)was_lock_n; last_vb = vb; } /* (counted from the lock) */
 			if (lock_gen != (unsigned long long)was_lock_n) why = 1;
@@ -315,7 +381,7 @@ static void try_release(XCtx *c, u32 self) {
 				}
 				last_vb = vb;
 				last_rel = xrc_qpc();
-				xrc_call_guest(c, 0x00e8d3c0u, 0, 0);
+				fl_release(c);
 				M32(self + 0x40) = 0;
 			}
 			return;
@@ -329,7 +395,7 @@ static void try_release(XCtx *c, u32 self) {
 			{ /* (XRC_HITCH_MS: the own clock's releases every 2 s -- the period, how late, how often the schedule restarted) */
 				static int od = -1;
 				static unsigned long long o_at, o_n, o_late, o_re, o_main;
-				if (od < 0) od = getenv("XRC_HITCH_MS") != 0;
+				if (od < 0) od = xrc_getenv("XRC_HITCH_MS") != 0;
 				if (od && last_rel) {
 					o_n++; o_late += now > due ? now - due : 0; o_re += now > due + 10000ull; o_main += tr_main;
 					if (!o_at) o_at = now;
@@ -342,7 +408,7 @@ static void try_release(XCtx *c, u32 self) {
 			}
 #endif
 			last_rel = !last_rel || now > due + 10000ull ? now : due;
-			xrc_call_guest(c, 0x00e8d3c0u, 0, 0);
+			fl_release(c);
 			M32(self + 0x40) = 0;
 		}
 	}
@@ -362,7 +428,7 @@ static void XRC_CC m_frame_wait(XCtx *c) {
 	if (fw_end && t0 > fw_end) { /* (vsync pacing: the main thread's work since the last frame wait, less its time blocked presenting) */
 		unsigned long long w = t0 - fw_end, b = xrc_present_block_us - fw_blk0;
 		w = w > b ? w - b : 0;
-		if (w > 1000000ull / XRC_FRAME_LIMIT + 2000ull) w = 1000000ull / XRC_FRAME_LIMIT + 2000ull;
+		if (w > 1000000ull / (unsigned long long)fl_rate() + 2000ull) w = 1000000ull / (unsigned long long)fl_rate() + 2000ull;
 		vs_work = w >= vs_work ? vs_work + (w - vs_work + 1) / 2 : vs_work - (vs_work - w) / 8;
 	}
 	u32 self = c->ecx, cb = M32(self + 0x38);
@@ -449,12 +515,12 @@ static void bst_read(void) {
 	const char *e;
 	if (bst_ready) return;
 	bst_keys = xrc_boost_on();
-	e = getenv("XRC_BOOST_SPEED");
+	e = xrc_getenv("XRC_BOOST_SPEED");
 	if (e && (atoi(e) == 2 || atoi(e) == 4 || atoi(e) == 8)) bst_speed = atoi(e);
-	bst_stats = (e = getenv("XRC_BOOST_STATS")) != 0 && e[0] == '1';
-	bst_gil = (e = getenv("XRC_BOOST_GIL")) != 0 && e[0] == '1';
-	bst_one_hit = (e = getenv("XRC_BOOST_ONE_HIT")) != 0 && e[0] == '1';
-	bst_cp = (e = getenv("XRC_BOOST_CP")) != 0 && e[0] == '1';
+	bst_stats = (e = xrc_getenv("XRC_BOOST_STATS")) != 0 && e[0] == '1';
+	bst_gil = (e = xrc_getenv("XRC_BOOST_GIL")) != 0 && e[0] == '1';
+	bst_one_hit = (e = xrc_getenv("XRC_BOOST_ONE_HIT")) != 0 && e[0] == '1';
+	bst_cp = (e = xrc_getenv("XRC_BOOST_CP")) != 0 && e[0] == '1';
 	bst_log = xrc_tool_env("XRC_BOOST_LOG") != 0;
 	bst_probe = xrc_tool_env("XRC_BOOST_PROBE") != 0;
 	if ((e = xrc_tool_env("XRC_BOOST_FROM")) != 0) bst_from = (unsigned)atoi(e);
@@ -675,7 +741,7 @@ static void XRC_CC bst_update(XCtx *c) {
 				        bst_pc_live(n) ? "live" : "GONE", M32(bst_pc[n].ch), M32(bst_pc[n].ps + 0x688), bst_side(bst_pc[n].ch));
 		n = nupd < bst_from ? (nupd++, 1) : bst_speed;
 		real = (s32)M32(stp);
-		if (bst_log && (nlog++ % 600) == 0) xrc_log("xrc: boost: step %d x %d\n", real, n);
+		if (bst_log && (nlog++ % 600) == 0) xrc_log("xrc: boost: step %d x %d (update %u, play time %u)\n", real, n, nlog - 1, M32(0x0282b230u) ? M32(M32(0x0282b230u) + 0x2580) : 0u);
 		if (n > 1) M32(stp) = (u32)(real * n);
 		if (bst_gil && (b = M32(0x0282b230u)) != 0) {
 			u32 g = M32(b + 0x2578);
@@ -770,6 +836,98 @@ static void XRC_CC bst_param(XCtx *c) {
 		xrc_log("xrc: boost: param %u of %08x (side %d slot %d) = %d (was %d, the game's %d; HP %d)\n", idx, ch, bst_side(ch), bst_slot(ch),
 		        (s32)now, (s32)was, (s32)game, (s32)M32(ch + 0x290));
 }
+/* 00f061e0 (thiscall (view-projection matrix, pass mask), ret 8): an AABB tree's (CDev.Engine.Dw.Renderer.AabbTreeScene)
+ * visible objects for one pass -> the vector at this + 0x128 (begin +0x12c, end +0x130; room for (+0x118 + 15) & ~15
+ * reserved first). The matrix: 16 floats, row-vector (clip = v * M; 00f06720 makes the planes from its columns). The
+ * leaves: +0x108, +0x118 of them, 12 bytes {object, key (-1: removed), order}. An object: +0x30 its world matrix
+ * (rows of 4 floats, translation in the fourth), +0x70 its local box (min xyzw, max xyzw: 00f01f40 tests that box
+ * through that matrix), +0xa0 flags (the pass mask bits, 0x80 skinned). 00ed0020 draws the list (the eax it returns).
+ * Characters vanishing (Android players, 2026-11-28): with long frames the game steps its logic by several 1/60 s ticks
+ * at once, and the tree's culling then drops characters from the lists (x86 reproduces it with XRC_TIME_SCALE=6
+ * XRC_TIME_SCALE_AT=60, with the octree walk's frustum tests switched off too -- not the GPU, not ARM math; desktops at
+ * 60 fps never see it). Here every object of the tree with the pass's mask whose box centre is within XRC_NEAR_DIST of
+ * the camera (world units, about metres; default FV_NEAR; 0 = the game's lists alone) is listed too, whatever the
+ * culling said. The camera: the tree's main view's (its pass with mask 1) eye, the point that matrix maps to clip x = y = w = 0,
+ * kept for each tree (each scene has its own camera); the tree's other passes (the shadows': orthographic, no eye) use it. The leaves are read each call (a tree has a few hundred:
+ * cheap; nothing kept between calls, so never a removed or freed object). An object is listed once (00ed0020 links
+ * same-bucket characters through +0x11c: a duplicate would loop). */
+#define FV_NEAR 80.0f   /* world units (x86 at XRC_TIME_SCALE=6: 40 still left some gaps, 80 none) */
+#define FV_SET 8192u    /* (the listed-objects set: a power of two) */
+static struct { u32 ob, stamp; } fv_set[FV_SET];
+static u32 fv_stamp;
+#define FV_TREES 16u
+static struct { u32 tree, used; float eye[3]; } fv_cam[FV_TREES]; /* (each tree's camera; used 0: free) */
+static u32 fv_used;
+static float fv_eye[3]; /* (the camera of the tree being listed) */
+static float fv_f(u32 a) { float f; u32 v = M32(a); memcpy(&f, &v, 4); return f; }
+/* the eye of a perspective matrix at m: solves v . col0 + m30 = 0, v . col1 + m31 = 0, v . col3 + m33 = 0 */
+static int fv_eye_of(u32 m, float *e) {
+	float a[3][3], b[3], d;
+	int r, j, cols[3] = {0, 1, 3};
+	for (r = 0; r < 3; r++) {
+		for (j = 0; j < 3; j++) a[r][j] = fv_f(m + 4 * (j * 4 + cols[r]));
+		b[r] = -fv_f(m + 4 * (12 + cols[r]));
+	}
+	d = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+	if (!(d > 1e-12f || d < -1e-12f)) return 0; /* (orthographic: no eye) */
+	e[0] = (b[0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (b[1] * a[2][2] - a[1][2] * b[2]) + a[0][2] * (b[1] * a[2][1] - a[1][1] * b[2])) / d;
+	e[1] = (a[0][0] * (b[1] * a[2][2] - a[1][2] * b[2]) - b[0] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * b[2] - b[1] * a[2][0])) / d;
+	e[2] = (a[0][0] * (a[1][1] * b[2] - b[1] * a[2][1]) - a[0][1] * (a[1][0] * b[2] - b[1] * a[2][0]) + b[0] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])) / d;
+	return e[0] > -1e7f && e[0] < 1e7f && e[1] > -1e7f && e[1] < 1e7f && e[2] > -1e7f && e[2] < 1e7f; /* (false for NaN too) */
+}
+/* the squared distance of an object's box centre (through its world matrix) from the eye; huge when not finite */
+static float fv_dist2(u32 ob) {
+	float c[3], w[3], d2;
+	int i;
+	for (i = 0; i < 3; i++) c[i] = (fv_f(ob + 0x70 + 4 * i) + fv_f(ob + 0x80 + 4 * i)) * 0.5f;
+	for (i = 0; i < 3; i++)
+		w[i] = c[0] * fv_f(ob + 0x30 + 4 * i) + c[1] * fv_f(ob + 0x40 + 4 * i) + c[2] * fv_f(ob + 0x50 + 4 * i) + fv_f(ob + 0x60 + 4 * i) - fv_eye[i];
+	d2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+	return d2 >= 0 && d2 < 1e30f ? d2 : 1e30f;
+}
+static void XRC_CC m_tree_visible(XCtx *c) {
+	static XFn orig;
+	static float near2 = -1;
+	u32 t = c->ecx, m = M32(c->esp + 4), mask = M32(c->esp + 8), n, base, b, e0, j, k, q;
+	unsigned i;
+	float e[3];
+	if (!orig) orig = xrc_translation_of(0x00f061e0u);
+	if (near2 < 0) { const char *s = xrc_getenv("XRC_NEAR_DIST"); float d = s ? (float)atof(s) : FV_NEAR; near2 = d > 0 ? d * d : 0; }
+	orig(c);
+	if (near2 <= 0) return;
+	{ /* (the tree's camera: its main view's, the latest) */
+		unsigned s, old = 0;
+		for (s = 0; s < FV_TREES && !(fv_cam[s].used && fv_cam[s].tree == t); s++) if (fv_cam[s].used < fv_cam[old].used) old = s;
+		if (mask == 1 && m && fv_eye_of(m, e)) {
+			if (s == FV_TREES) { s = old; fv_cam[s].tree = t; }
+			memcpy(fv_cam[s].eye, e, sizeof e);
+			fv_cam[s].used = ++fv_used;
+		}
+		if (s == FV_TREES) return; /* (no main view seen for this tree yet) */
+		memcpy(fv_eye, fv_cam[s].eye, sizeof fv_eye);
+	}
+	n = M32(t + 0x118); base = M32(t + 0x108); b = M32(t + 0x12c); e0 = M32(t + 0x130);
+	if (!n || !base || !b || e0 < b || (e0 - b) / 4 > n) return;
+	k = (e0 - b) / 4;
+	if (!++fv_stamp) { memset(fv_set, 0, sizeof fv_set); fv_stamp = 1; }
+#define FV_H(o) (((o) * 2654435761u) >> 19) /* (13 bits: FV_SET) */
+	for (q = 0; q < k; q++) { /* (what the pass lists already) */
+		u32 ob = M32(b + 4 * q);
+		for (i = FV_H(ob); fv_set[i].stamp == fv_stamp && fv_set[i].ob != ob; i = (i + 1) & (FV_SET - 1)) {}
+		fv_set[i].ob = ob; fv_set[i].stamp = fv_stamp;
+	}
+	for (j = 0; j < n && k < n && k < FV_SET / 2; j++) {
+		u32 ob = M32(base + 12 * j);
+		if (!ob || M32(base + 12 * j + 4) == 0xffffffffu || (M32(ob + 0xa0) & mask) != mask) continue;
+		for (i = FV_H(ob); fv_set[i].stamp == fv_stamp && fv_set[i].ob != ob; i = (i + 1) & (FV_SET - 1)) {}
+		if (fv_set[i].stamp == fv_stamp) continue; /* (listed already: the game's list, or this leaf twice) */
+		if (fv_dist2(ob) >= near2) continue;
+		fv_set[i].ob = ob; fv_set[i].stamp = fv_stamp;
+		M32(b + 4 * k) = ob; k++;
+	}
+#undef FV_H
+	M32(t + 0x130) = b + 4 * k;
+}
 #define BOOSTERS                                                                                                       \
 	{0x00e8b910u, bst_update, "update phases (Boosters: keys, game speed, max gil)"},                                   \
 	{0x00b6c620u, bst_gil_add, "gil + delta (Boosters: max gil keeps the real gil)"},                                  \
@@ -778,13 +936,16 @@ static void XRC_CC bst_param(XCtx *c) {
 	{0x00b694e0u, bst_cp_spend, "CP spent in the Crystarium (Boosters: free with max CP)"},                               \
 	{0x00b6e600u, bst_load, "party data from a save (Boosters: the real gil and CP)"},                                    \
 	{0x0046e6b0u, bst_add_hp, "battle HP change (Boosters: one-hit kills)"},                                          \
-	{0x004b8270u, bst_param, "battle parameter recompute (Boosters: max stats)"},
+	{0x004b8270u, bst_param, "battle parameter recompute (Boosters: max stats)"},                                      \
+	{0x00f061e0u, m_tree_visible, "AABB tree visible objects (XRC_NEAR_DIST: every object near the camera listed)"},
 
 #ifdef XRC_FRAME_LIMIT
 const XrcManual xrc_manual_game[] = {
 	BOOSTERS
 	{0x00e8d220u, m_pacer_tick, "frame pacer tick (XRC_FRAME_LIMIT)"},
 	{0x00e8d560u, m_frame_wait, "frame wait (XRC_FRAME_LIMIT: released at once if due)"},
+	{0x00e8d490u, fps_step, "the frame time (XRC_FPS over 60: in 1/rate s ticks)"},
+	{0x00ba7580u, fps_face, "a facial joint's blend (XRC_FPS over 60: by the step -- lip sync)"},
 	{0x00e8d5a0u, xo_00e8d5a0, "frame due (fast: a minimum of idle work)"},
 };
 #else

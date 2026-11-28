@@ -230,7 +230,7 @@ done:
 void XRC_CC xo_00d785d0(XCtx *c) {
 	static XFn orig;
 	if (!orig) orig = xrc_translation_of(FN_BUILD);
-	if (fast_mode < 0) fast_mode = getenv("XRC_NO_FAST") ? 2 : xrc_tool_env("XRC_FAST_CHECK") ? 1 : 0;
+	if (fast_mode < 0) fast_mode = xrc_getenv("XRC_NO_FAST") ? 2 : xrc_tool_env("XRC_FAST_CHECK") ? 1 : 0;
 	if (fast_mode == 2 || in_orig) { orig(c); return; } /* (in_orig: the translation's own recursion, when checking) */
 	if (fast_mode == 1) { checked(c, orig); return; }
 	native(c);
