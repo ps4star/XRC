@@ -28,6 +28,11 @@
 .set UW_LBY,    0x02871f38 # 16:10: the movie quad's height, aspect x 9 / 16 (letterboxed)
 .set UW_GMW,    0x02871f3c # the GraphicsManager's own width, height (the back buffer's, while UW_FLAG; c_905ba8 sets its +0x20 / +0x24 to 1280 x 720)
 .set UW_GMH,    0x02871f40
+# (0x02871f44..5c: the test translation's per-group flags, hle_d3d9.c XRC_UW_OFF; 64 / 70..ef: its probe's)
+.set UW_MMX,    0x02871f60 # ultrawide: the minimap's x moved this much more (its own units), to the screen's right as at 16:9 (0 = as the mod)
+.set UW_BTL,    0x02871f68 # counted up by a battle's per-frame update (00491750): the runtime's "a battle this frame" (the HUD's edges)
+.set UW_PJN,    0x02871f80 # the 3D -> 2D projections (006b84e0) made since the runtime's last Present: how many (up to 15),
+.set UW_PJ,     0x02871f84 # their x y (UI units, 8 bytes each): the world-attached 2D the runtime does not move
 # the game's constants
 .set F_1280,    0x0114a9e4 # 1280.0
 .set F_HALF,    0x0109b130 # 0.5
@@ -69,10 +74,16 @@ AT 00905bad
 HOOK 00a0548d, c_a0548d
 HOOK 00a054ef, c_a054ef
 HOOK 00a0567c, c_a0567c
+# 00ec1e70 ("a size given on the command line?", 21 callers -- the device, the UI): retail says yes only when the
+# width is not 1280 AND the height not 720, so 1280x540 (21:9) and 960x720 (4:3) fell back to 1280 x 720 (2026-11-30):
+# yes unless it is 1280 x 720 itself
+HOOK 00ec1e70, c_ec1e70
+# 00491750 (a battle's per-frame update: called once a frame in a battle, never in the field or a cutscene): UW_BTL + 1
+HOOK 00491750, c_491750
 # 006b84e0: the 2D canvas's width 720 x aspect, its x moved by half the extra width
 HOOK 006b84f7, c_6b84f7
 HOOK 006b865f, c_6b865f
-# (16:10: its y on the taller canvas, the UI's 720 in its middle: y x UW_CANS - UW_CANY)
+# (16:10: its y on the taller canvas, the UI's 720 in its middle: y x UW_CANS - UW_CANY; at any aspect: the point kept in UW_PJ -- GUI Scale too)
 HOOK 006b8694, c_6b8694
 # 00ce2c80 (the Vfx BaseCamera's defaults): its centre x and width from the canvas
 HOOK 00ce2c83, c_ce2c83
@@ -203,7 +214,8 @@ c_a0548d:
 	fmul dword ptr [UW_MM]
 	jmp 0x00a05494
 
-# the minimap's x: 640 + ([edx+0x1f20] - 640) x (16/9) / aspect
+# the minimap's x: 640 + ([edx+0x1f20] - 640) x (16/9) / aspect (the mod's: where it is at 16:9), + UW_MMX (2026-11-30: as far
+# from the screen's right edge as at 16:9; 0 with XRC_UW_HUD=0)
 c_a054ef:
 	cmp dword ptr [UW_FLAG], 1
 	je 1f
@@ -217,6 +229,7 @@ c_a054ef:
 	fdiv dword ptr [F_16_9]
 	.byte 0xde, 0xf9 # fdivp st(1), st(0): st(1) / st(0) (as bytes: GNU as swaps fdivp's operands)
 	.byte 0xde, 0xc1 # faddp st(1), st(0)
+	fadd dword ptr [UW_MMX]
 	fstp dword ptr [esp + 0x234]
 	jmp 0x00a054f8
 
@@ -257,7 +270,38 @@ c_6b8694:
 	mulss xmm0, dword ptr [UW_CANS]
 	subss xmm0, dword ptr [UW_CANY]
 1:	movss dword ptr [ecx + 4], xmm0
+	push eax
+	push edx
+	mov eax, dword ptr [UW_PJN]
+	cmp eax, 15
+	jae 3f
+	mov edx, dword ptr [ecx]
+	mov dword ptr [UW_PJ + eax * 8], edx
+	mov edx, dword ptr [ecx + 4]
+	mov dword ptr [UW_PJ + 4 + eax * 8], edx
+	inc eax
+	mov dword ptr [UW_PJN], eax
+3:	pop edx
+	pop eax
 	jmp 0x006b869c
+
+c_ec1e70:
+	cmp dword ptr [0x026e5168], 0x500
+	jne 1f
+	cmp dword ptr [0x026e516c], 0x2d0
+	jne 1f
+	xor al, al
+	ret
+1:	mov al, 1
+	ret
+
+# (the entry's push ebp / mov ebp, esp / sub esp, 0x2c: 6 bytes)
+c_491750:
+	inc dword ptr [UW_BTL]
+	push ebp
+	mov ebp, esp
+	sub esp, 0x2c
+	jmp 0x00491756
 
 # (1280 x 0.5 = 640 and 1280 without UW_FLAG: exact)
 c_ce2c83:

@@ -73,20 +73,23 @@ static int vs_frame;               /* this frame released by vsync pacing (prese
  * by turns -- here (fps_step) the frame time is the releases' interval in ticks of 1/N s instead (2500 units at 120:
  * a frame on time steps exactly 1/N s; one late, its whole ticks), so the game keeps the real time at any rate. The
  * limiter releases frames at N a second (fl_rate: its period, the vsync pacing's display check, the idle budget). A
- * game target under 60 (the pacer's [this + 4]: a scene asking 30) is still kept. XRC_FPS unset, 60 or less: 60 as
+ * game target under 60 (the pacer's [this + 4]: a scene asking 30) is still kept. XRC_FPS=30: the 30 fps limit (xrc_frame_limit, the
+ * runtime's: the launcher's FPS 30 since 2026-11-30, no Build); unset or another 60 or less: 60 as
  * always. */
 static int fl_mode = -1; /* XRC_FPS: 0 off (60), -2 the display's rate, else N */
 static int fl_rate(void) {
 	extern int xrc_display_hz;
+	static unsigned fl_g;
+	if (XRC_ENV_CHANGED(fl_g)) fl_mode = -1; /* (XRC_FPS changed in the in-game menu, xrc_menu.c) */
 	if (fl_mode == -1) {
 		const char *e = xrc_getenv("XRC_FPS");
 		int n = e ? atoi(e) : 0;
 		fl_mode = 0;
 		if (e && (!strcmp(e, "vsync") || !strcmp(e, "max"))) fl_mode = -2;
-		else if (XRC_FRAME_LIMIT == 60 && n > 61) fl_mode = n > 360 ? 360 : n;
-		if (fl_mode) xrc_log("xrc: frame rate: over 60 -- %s (the logic steps 1/rate s a frame)\n", fl_mode == -2 ? "the display's refresh rate" : e);
+		else if (xrc_frame_limit() == 60 && n > 61) fl_mode = n > 360 ? 360 : n;
+		{ static int said = -3; if (fl_mode && fl_mode != said) xrc_log("xrc: frame rate: over 60 -- %s (the logic steps 1/rate s a frame)\n", fl_mode == -2 ? "the display's refresh rate" : e); said = fl_mode; } /* (once a change) */
 	}
-	if (!fl_mode || XRC_FRAME_LIMIT != 60) return XRC_FRAME_LIMIT;
+	if (!fl_mode || xrc_frame_limit() != 60) return xrc_frame_limit();
 	if (fl_mode == -2) return xrc_display_hz > 61 ? (xrc_display_hz > 360 ? 360 : xrc_display_hz) : 60;
 	return fl_mode;
 }
@@ -200,7 +203,7 @@ static int vsync_pace(XCtx *c, u32 self, unsigned long long period, unsigned lon
 	if (env < 0) { const char *e = xrc_getenv("XRC_VSYNC_PACE"); env = !(e && e[0] == '0'); }
 	if (seen_gen != xrc_swap_gen || seen_shown != xrc_swap_shown) { seen_gen = xrc_swap_gen; seen_shown = xrc_swap_shown; off = 0; win_at = 0; }
 	if (!env) why = 1;
-	else if (XRC_FRAME_LIMIT != 60) why = 2;
+	else if (xrc_frame_limit() != 60) why = 2;
 	else if (!xrc_vk_vsync) why = 3;
 	else if (xrc_display_hz < fl_rate() - 1 || xrc_display_hz > fl_rate() + 1) why = 4;
 	else if (period > 10000000ull / (unsigned long long)(fl_rate() - 2)) why = 5;
@@ -470,7 +473,8 @@ static void XRC_CC m_frame_wait(XCtx *c) {
  * each one on and off -- the window's key events take those keys from the game then (vk_d3d9.c boost_key ->
  * xrc_boost_press, taken here once a frame) --, all off at the start. The start, and each change, shows the states at
  * the top left for a few seconds (xrc_osd_show). Each booster is transient: off, the game is as it was.
- *   F1  game speed 1x -> 2x -> 4x -> 8x -> 1x: the game logic's step x N. The main loop takes the last frame's time
+ *   F1  game speed 1x .. 8x by 0.25x (2026-11-30: a slider in the F1 menu -- xrc_boost_speed, hundredths; before, a
+ *       1, 2, 4, 8 cycle): the game logic's step x N (the hundredths' remainder carried to the next frame). The main loop takes the last frame's time
  *       (00e8d490 at 00e8a3b3: 1/300000 s units, rounded to whole 1/60 s ticks), clamps it (the fps limits, a fixed step)
  *       and runs the update phases with it -- 00e8b910(UPDATE_BEGIN, UPDATE_END, &step) at 00e8a652, then the INTERVAL
  *       ones with the same step (the phase names: the table at 02667d98). x N there: each frame steps N frames' worth --
@@ -498,12 +502,12 @@ static void XRC_CC m_frame_wait(XCtx *c) {
  *       made while on holds 999,999.)
  *   F9  CP multiplier 1x -> 2x -> 4x -> 8x -> 1x: the CP a battle gives (bst_rewards, below).
  *   F10 item drops: default -> 100% common -> 100% rare -> default: each defeated enemy's drop (bst_drop_entry, below).
- * XRC_BOOST_SPEED=2|4|8 / _STATS=1 / _GIL=1 / _ONE_HIT=1 / _CP=1 / _CPX=2|4|8 / _DROPS=common|rare: the start states (tests; the launcher writes only
+ * XRC_BOOST_SPEED=N (1..8, by 0.25: 1.25, 2, ..) / _STATS=1 / _GIL=1 / _ONE_HIT=1 / _CP=1 / _CPX=2|4|8 / _DROPS=common|rare: the start states (tests; the launcher writes only
  * XRC_BOOST). Tools builds: XRC_BOOST_LOG=1 (each HP change, the parameter recomputes, the step each 600th, the CP
  * changes), XRC_BOOST_FROM=N (the game speed only from logic update N on), XRC_BOOST_KEYS=N:M,.. (at logic update N the
  * keys of mask M pressed: 1 F1, 2 F2, 4 F3, 8 F4, 16 F8, 32 F9, 64 F10 -- tests without a keyboard; 128: 100 CP given to all, 256: 500 gil added), XRC_BOOST_PROBE=1 (the party's
  * characters and what points to them) */
-static int bst_ready, bst_keys, bst_speed = 1, bst_stats, bst_gil, bst_one_hit, bst_cp, bst_log, bst_probe, bst_rescale;
+static int bst_ready, bst_keys, bst_speed = 100 /* (hundredths) */, bst_stats, bst_gil, bst_one_hit, bst_cp, bst_log, bst_probe, bst_rescale;
 static int bst_cpx = 1, bst_drops; /* (F9 the CP multiplier 1, 2, 4, 8; F10 item drops 0 the game's, 1 every common one, 2 every rare one) */
 static const char *bst_drops_name(void) { return bst_drops == 1 ? "100% common" : bst_drops == 2 ? "100% rare" : "default"; }
 static unsigned bst_from, bst_nkey, bst_key_at[16], bst_key_mask[16];
@@ -520,7 +524,11 @@ static void bst_read(void) {
 	if (bst_ready) return;
 	bst_keys = xrc_boost_on();
 	e = xrc_getenv("XRC_BOOST_SPEED");
-	if (e && (atoi(e) == 2 || atoi(e) == 4 || atoi(e) == 8)) bst_speed = atoi(e);
+	if (e && *e) { /* (1..8: rounded to a quarter) */
+		int v = (int)(atof(e) * 4.0 + 0.5) * 25;
+		bst_speed = v < 100 ? 100 : v > 800 ? 800 : v;
+		__atomic_store_n(&xrc_boost_speed, bst_speed, __ATOMIC_RELEASE);
+	}
 	bst_stats = (e = xrc_getenv("XRC_BOOST_STATS")) != 0 && e[0] == '1';
 	bst_gil = (e = xrc_getenv("XRC_BOOST_GIL")) != 0 && e[0] == '1';
 	bst_one_hit = (e = xrc_getenv("XRC_BOOST_ONE_HIT")) != 0 && e[0] == '1';
@@ -538,8 +546,8 @@ static void bst_read(void) {
 			bst_key_mask[bst_nkey++] = (unsigned)strtoul(end + 1, &end, 10);
 			e = *end == ',' ? end + 1 : end;
 		}
-	if (bst_keys || bst_speed > 1 || bst_stats || bst_gil || bst_one_hit || bst_cp || bst_cpx > 1 || bst_drops)
-		xrc_log("xrc: boosters%s: game speed %d00%%%s%s%s%s, CP x%d, item drops %s\n", bst_keys ? " (F1-F4, F8-F10)" : "", bst_speed, bst_stats ? ", max stats" : "",
+	if (bst_keys || bst_speed > 100 || bst_stats || bst_gil || bst_one_hit || bst_cp || bst_cpx > 1 || bst_drops)
+		xrc_log("xrc: boosters%s: game speed %d%%%s%s%s%s, CP x%d, item drops %s\n", bst_keys ? " (F1-F4, F8-F10)" : "", bst_speed, bst_stats ? ", max stats" : "",
 		        bst_gil ? ", max gil" : "", bst_one_hit ? ", one-hit kills" : "", bst_cp ? ", max CP" : "", bst_cpx, bst_drops_name());
 	bst_ready = 1;
 }
@@ -553,7 +561,7 @@ static void bst_osd(int ms) {
 	const char *p[8];
 	int k;
 	snprintf(l[0], sizeof l[0], "BOOSTERS");
-	snprintf(l[1], sizeof l[1], "%cF1 SPEED %dX", bst_speed > 1 ? '+' : '-', bst_speed);
+	snprintf(l[1], sizeof l[1], "%cF1 SPEED %d.%02dX", bst_speed > 100 ? '+' : '-', bst_speed / 100, bst_speed % 100);
 	snprintf(l[2], sizeof l[2], "%cF2 MAX STATS %s", bst_stats ? '+' : '-', bst_stats ? "ON" : "OFF");
 	snprintf(l[3], sizeof l[3], "%cF3 MAX GIL %s", bst_gil ? '+' : '-', bst_gil ? "ON" : "OFF");
 	snprintf(l[4], sizeof l[4], "%cF4 ONE-HIT KILLS %s", bst_one_hit ? '+' : '-', bst_one_hit ? "ON" : "OFF");
@@ -562,7 +570,7 @@ static void bst_osd(int ms) {
 	snprintf(l[7], sizeof l[7], "%cF10 ITEM DROPS %s", bst_drops ? '+' : '-', bst_drops == 1 ? "100% COMMON" : bst_drops == 2 ? "100% RARE" : "DEFAULT");
 	for (k = 0; k < 8; k++) p[k] = l[k];
 	xrc_osd_show(p, 8, ms);
-	xrc_log("xrc: boosters: speed %dx, max stats %s, max gil %s, one-hit kills %s, max CP %s, CP x%d, item drops %s\n", bst_speed, bst_stats ? "on" : "off",
+	xrc_log("xrc: boosters: speed %d.%02dx, max stats %s, max gil %s, one-hit kills %s, max CP %s, CP x%d, item drops %s\n", bst_speed / 100, bst_speed % 100, bst_stats ? "on" : "off",
 	        bst_gil ? "on" : "off", bst_one_hit ? "on" : "off", bst_cp ? "on" : "off", bst_cpx, bst_drops_name());
 }
 /* F9, the CP multiplier: a battle's rewards summed up (00b40e90(out), cdecl, 1: there are some) -- the records of
@@ -754,7 +762,8 @@ static void XRC_CC bst_load(XCtx *c) {
  * step) keeps the real time: a call that added the step x N to it gets the real step added instead. */
 static void XRC_CC bst_update(XCtx *c) {
 	static XFn orig;
-	static s32 real;
+	static s32 real, scaled;
+	static s64 carry;
 	u32 ra = M32(c->esp), stp = M32(c->esp + 12), b, pt = 0;
 	if (!orig) orig = xrc_translation_of(0x00e8b910u);
 	bst_read();
@@ -762,10 +771,12 @@ static void XRC_CC bst_update(XCtx *c) {
 		static unsigned nlog, nupd, nframe;
 		int n;
 		if (bst_keys) {
+			int sp = __atomic_load_n(&xrc_boost_speed, __ATOMIC_ACQUIRE);
 			unsigned p = __atomic_exchange_n(&xrc_boost_press, 0u, __ATOMIC_SEQ_CST), k;
 			for (k = 0; k < bst_nkey; k++) if (bst_key_at[k] == nframe) p |= bst_key_mask[k];
 			if (nframe++ == 0) bst_osd(6000);
-			if (p & 1u) bst_speed = bst_speed >= 8 ? 1 : bst_speed * 2;
+			if (p & 1u) { sp = sp >= 800 ? 100 : sp + 25; __atomic_store_n(&xrc_boost_speed, sp, __ATOMIC_RELEASE); } /* (tests, XRC_BOOST_KEYS mask 1: + 0.25x) */
+			if (sp != bst_speed) { bst_speed = sp; p |= 1u; }
 			if (p & 2u) { bst_stats = !bst_stats; bst_stats_apply(c); }
 			if (p & 4u) bst_gil_set(!bst_gil);
 			if (p & 8u) bst_one_hit = !bst_one_hit;
@@ -791,10 +802,11 @@ static void XRC_CC bst_update(XCtx *c) {
 			for (n = 0; n < bst_npc; n++)
 				xrc_log("xrc: boost probe: frame %u: chara %08x %s (vt %08x, set's chara %08x, side %d)\n", nframe, bst_pc[n].ch,
 				        bst_pc_live(n) ? "live" : "GONE", M32(bst_pc[n].ch), M32(bst_pc[n].ps + 0x688), bst_side(bst_pc[n].ch));
-		n = nupd < bst_from ? (nupd++, 1) : bst_speed;
+		n = nupd < bst_from ? (nupd++, 100) : bst_speed;
 		real = (s32)M32(stp);
 		if (bst_log && (nlog++ % 600) == 0) xrc_log("xrc: boost: step %d x %d (update %u, play time %u)\n", real, n, nlog - 1, M32(0x0282b230u) ? M32(M32(0x0282b230u) + 0x2580) : 0u);
-		if (n > 1) M32(stp) = (u32)(real * n);
+		if (n != 100) { s64 t = (s64)real * n + carry; scaled = (s32)(t / 100); carry = t - (s64)scaled * 100; M32(stp) = (u32)scaled; }
+		else { scaled = real; carry = 0; }
 		if (bst_gil && (b = M32(0x0282b230u)) != 0) {
 			u32 g = M32(b + 0x2578);
 			if (!bst_gil_have) { bst_gil_real = g; bst_gil_have = 1; }
@@ -802,13 +814,13 @@ static void XRC_CC bst_update(XCtx *c) {
 			if (g != 999999999u) M32(b + 0x2578) = 999999999u;
 		}
 	}
-	if (bst_speed <= 1 || (ra != 0x00e8a657u && ra != 0x00e8a6b4u) || (s32)M32(stp) != real * bst_speed || !(b = M32(0x0282b230u))) {
+	if (scaled == real || (ra != 0x00e8a657u && ra != 0x00e8a6b4u) || (s32)M32(stp) != scaled || !(b = M32(0x0282b230u))) {
 		orig(c);
 		return;
 	}
 	pt = M32(b + 0x2580);
 	orig(c);
-	if (M32(0x0282b230u) == b && M32(b + 0x2580) - pt == (u32)(real * bst_speed)) M32(b + 0x2580) = pt + (u32)real;
+	if (M32(0x0282b230u) == b && M32(b + 0x2580) - pt == (u32)scaled) M32(b + 0x2580) = pt + (u32)real;
 }
 /* 00b6c620 (cdecl (delta)): gil + delta, clamped to 0 .. 999,999,999, returned. With max gil on the change goes to the
  * real gil; the game's stays at the cap */
@@ -847,10 +859,32 @@ static void XRC_CC bst_add_hp(XCtx *c) {
 	if (!orig) orig = xrc_translation_of(0x0046e6b0u);
 	bst_read();
 	if (bst_one_hit && (s32)d < 0 && ((1u << (side & 31)) & 0xa2u)) M32(c->esp + 4) = 0xc0000001u;
+#ifndef XRC_NO_TOOLS
+	{ /* XRC_TEST_LOW_HP=1 (tools; tests of the low-HP screen effects): a party member hit is left at 15% of its max HP */
+		static int lo = -1;
+		if (lo < 0) lo = xrc_tool_env("XRC_TEST_LOW_HP") != 0;
+		if (lo && (s32)d < 0 && bst_party(ch)) {
+			s32 hp = (s32)M32(ch + 0x290), to = (s32)M32(ch + 0x6c8) * 15 / 100;
+			if (hp > to) M32(c->esp + 4) = (u32)(to - hp); else M32(c->esp + 4) = hp > 1 ? (u32)-1 : 0u; /* (then 1 HP a hit: the hits at low HP) */
+		}
+	}
+#endif
 	if (bst_log)
 		xrc_log("xrc: boost: hp %08x side %d slot %d: %d %+d (max %d, floor %d)\n", ch, side, bst_slot(ch), (s32)M32(ch + 0x290),
 		        (s32)M32(c->esp + 4), (s32)M32(ch + 0x6c8), (s32)M32(ch + 0x29c));
 	orig(c);
+	{ /* controller vibration (hle_dinput.c xrc_vibrate, XRC_VIBRATION; 2026-11-30): HP lost -- by a party member, a pulse on
+	   * both motors, stronger and longer the bigger its share of the max HP (a scratch 0.35 for 0.12 s, half the max HP or
+	   * more the full strength for 0.4 s); by an enemy (the party's hits landing), a light tick on the high motor */
+		s32 got = (s32)c->eax, mx = (s32)M32(ch + 0x6c8);
+		if (got < 0) {
+			if (bst_party(ch)) {
+				float f = mx > 0 ? (float)-got / (float)mx : 0.1f;
+				if (f > 0.5f) f = 0.5f;
+				xrc_vibrate(0.35f + f * 1.3f, 0.2f + f, 120u + (unsigned)(f * 560.0f));
+			} else if ((1u << (side & 31)) & 0xa2u) xrc_vibrate(0.0f, 0.3f, 60u);
+		}
+	}
 }
 /* 004b8270 (thiscall (idx), ret 4): a battle character's parameter set (chara + 0x2c4: pages of 64 dwords, page 4 the
  * effective values; its character at +0x688) recomputes parameter idx's effective value (004b84b0, to +0x400 + idx * 4)
@@ -980,6 +1014,131 @@ static void XRC_CC m_tree_visible(XCtx *c) {
 #undef FV_H
 	M32(t + 0x130) = b + 4 * k;
 }
+/* Cutscene blur switch (2026-11-30; XRC_CUTSCENE_BLUR=0, live: launcher Cutscene Blur, in-game menu). A real-time cutscene's
+ * depth of field and blur come from its timeline clips (registered by 00e8d7d0): DepthOfFieldClip (vtable 026648e0 -- setup
+ * 00fde950, per-frame 00fdf120 -> 00fdf270, end 00fdf1c0) and BlurClip (vtable 026650b8 -- 00fe3cf0, 00fe4230 -> 00fe4390,
+ * 00fe42d0). Each writes the scene's effect state through clip+0x24 -> vtbl[0x18] (0063cf80: its +0x1c), an object with
+ * vtable 025b1c30: vtbl[0x3c] 00b0d9f0 copies the 32-byte depth of field block (dword 0 on, then the focus distances and
+ * blur amounts: 1, 6.0, 3.0, 10, 2, 10, 0.85, 0.7 in the opening) to [+4]+0x1c4; vtbl[0x4c] 00b0da50 the blur block (byte 0
+ * on) to [+4]+0x1f0, and each passes it on at once (vtbl[0x1c] 00b164a0). Off: while a clip method runs, the setters are
+ * handed the block with its "on" cleared (cb_dof_set / cb_blur_set: the setups' calls, through the vtable), and after each
+ * clip method the stored flags are cleared too (the per-frame call into 00b0d9f0, devirtualized in 00fdf270 and so not
+ * hooked, copies the stored block: it stays off; and a switch to Off mid-cutscene takes effect at the next frame). Setup-only
+ * clips (no per-frame call) are why the setters themselves are hooked. The field's and battles' own effects never pass
+ * through these clips (cb_in: the setters change nothing outside them). Verified headless 2026-11-30 by XRC_TRACE_RT: the
+ * opening cutscene's depth of field pass (1280x720 -> 320x180 x3 -> 1280x720) gone. XRC_CUTSCENE_BLUR_LOG=1 (tools): each clear. */
+#include "xrc_env.h"
+static int cb_off(void) {
+	static int off = -1;
+	static unsigned g;
+	if (off < 0 || XRC_ENV_CHANGED(g)) { const char *e = xrc_getenv("XRC_CUTSCENE_BLUR"); off = e && *e == '0'; }
+	return off;
+}
+static int cb_in; /* a cutscene clip method running (the setters' calls from it) */
+static void cb_clear(u32 clip, int blur) {
+	u32 obj, t, d;
+	if (!clip || !(obj = M32(clip + 0x24)) || M32(M32(obj) + 0x18) != 0x0063cf80u) return;
+	if (!(t = M32(obj + 0x1c)) || M32(t) != 0x025b1c30u || !(d = M32(t + 4))) return;
+	if (blur ? M8(d + 0x1f0) != 0 : M32(d + 0x1c4) != 0) {
+		if (blur) M8(d + 0x1f0) = 0; else M32(d + 0x1c4) = 0;
+#ifndef XRC_NO_TOOLS
+		static int lg = -1;
+		static unsigned long long n;
+		if (lg < 0) lg = xrc_getenv("XRC_CUTSCENE_BLUR_LOG") != 0;
+		if (lg && ((++n) <= 8 || (n & (n - 1)) == 0)) xrc_log("xrc: cutscene blur: %s off (clip %08x, state %08x, clear %llu)\n", blur ? "blur" : "depth of field", clip, d, n);
+#endif
+	}
+}
+#define CB_CLIP(name, addr, blur)                                                                                        \
+	static void XRC_CC name(XCtx *c) {                                                                                   \
+		static XFn orig;                                                                                                 \
+		u32 self = c->ecx;                                                                                               \
+		if (!orig) orig = xrc_translation_of(addr);                                                                      \
+		cb_in++;                                                                                                         \
+		orig(c);                                                                                                         \
+		cb_in--;                                                                                                         \
+		if (cb_off()) cb_clear(self, blur);                                                                              \
+	}
+CB_CLIP(cb_dof_setup, 0x00fde950u, 0)
+CB_CLIP(cb_dof_frame, 0x00fdf120u, 0)
+CB_CLIP(cb_dof_end, 0x00fdf1c0u, 0)
+CB_CLIP(cb_blur_setup, 0x00fe3cf0u, 1)
+CB_CLIP(cb_blur_frame, 0x00fe4230u, 1)
+CB_CLIP(cb_blur_end, 0x00fe42d0u, 1)
+/* the setters (thiscall, (clip, block*), ret 8): the block's "on" cleared before it is copied */
+static void XRC_CC cb_dof_set(XCtx *c) {
+	static XFn orig;
+	u32 p = M32(c->esp + 8);
+	if (!orig) orig = xrc_translation_of(0x00b0d9f0u);
+	if (cb_in && p && cb_off()) M32(p) = 0;
+	orig(c);
+}
+static void XRC_CC cb_blur_set(XCtx *c) {
+	static XFn orig;
+	u32 p = M32(c->esp + 8);
+	if (!orig) orig = xrc_translation_of(0x00b0da50u);
+	if (cb_in && p && cb_off()) M8(p) = 0;
+	orig(c);
+}
+/* GUI Scale (2026-11-30): 009b5720, the main menu's per-frame update (thiscall (dt), ret 4) -- run every frame while
+ * the main menu (E) is open, its submenus too, and never in the field, a battle or a cutscene (call counts). While it
+ * runs, hle_d3d9.c's GUI Scale leaves every draw as it is (xrc_gui_menu_mark: the main menu is not scaled). */
+static void XRC_CC gm_update(XCtx *c) {
+	static XFn orig;
+	if (!orig) orig = xrc_translation_of(0x009b5720u);
+	xrc_gui_menu_mark();
+	orig(c);
+}
+/* GUI Scale (2026-11-30): 00d3ece0 (thiscall), a per-frame update of the field's gameplay -- every frame while the
+ * player is in the field, and never in a battle, a cutscene, a movie, the title or while the main menu is open (call
+ * counts). GUI Scale's field part scales only while it runs (xrc_gui_field_mark): not the title's menus, the subtitles. */
+static void XRC_CC fld_update(XCtx *c) {
+	static XFn orig;
+	if (!orig) orig = xrc_translation_of(0x00d3ece0u);
+	xrc_gui_field_mark();
+	orig(c);
+}
+/* GUI Scale / the ultrawide HUD (2026-11-30): 006b84e0, a 3D point projected to the UI's 2D (its output: the first argument,
+ * x then y) -- what the battle's world-attached marks (damage numbers, target marks, enemy ability names) are placed by.
+ * Each result is handed to hle_d3d9.c with its caller (xrc_pj_note), which marks it (pj_mark: x and y snapped to a fraction
+ * a HUD draw almost never has) -- the draws built from it are known as world-attached by that. */
+static void XRC_CC pj_project(XCtx *c) {
+	static XFn orig;
+	u32 ret = M32(c->esp), out = M32(c->esp + 4);
+	if (!orig) orig = xrc_translation_of(0x006b84e0u);
+	orig(c);
+	xrc_pj_note(ret, out);
+}
+/* The ultrawide HUD (2026-12-01): 00c19f30 (thiscall, through a vtable), a world-attached label placed -- the target's
+ * info box (name, HP, chain %) at its enemy: 006b84e0's projection clamped to the 16:9 screen's safe area (x 96 .. 1184)
+ * and handed to 008dd030 (cdecl: widget, position). At an ultrawide the box stopped at the 16:9 edge while its enemy
+ * stood further out, and lost the projection's mark there (taken for the HUD and pushed: a jump of the canvas's extra
+ * half width as it reached or left the edge) -- xrc_pj_clamp widens the clamp by that half width and marks the result. */
+/* GUI Scale / the ultrawide HUD (2026-12-01): 00c09f80 (thiscall, through a vtable), the battle HUD's per-frame update --
+ * every frame the battle HUD is drawn and no other (call counts, 10-frame slices, against the frames the party panel
+ * was drawn): from the battle's opening on, while it waits for commands and while a tutorial window pauses it, not on
+ * the results screen. (00491750, ultrawide.s's UW_BTL count, stops while the battle waits and starts after the HUD
+ * is up: the HUD was drawn at its 16:9 place and scale then -- the opening's HUD jumped out to the edges.) */
+static void XRC_CC bt_update(XCtx *c) {
+	static XFn orig;
+	if (!orig) orig = xrc_translation_of(0x00c09f80u);
+	xrc_gui_battle_mark();
+	orig(c);
+}
+static int tb_in;
+static void XRC_CC tb_place(XCtx *c) {
+	static XFn orig;
+	if (!orig) orig = xrc_translation_of(0x00c19f30u);
+	tb_in++;
+	orig(c);
+	tb_in--;
+}
+static void XRC_CC tb_position(XCtx *c) {
+	static XFn orig;
+	if (!orig) orig = xrc_translation_of(0x008dd030u);
+	if (tb_in) xrc_pj_clamp(M32(c->esp + 8));
+	orig(c);
+}
 #define BOOSTERS                                                                                                       \
 	{0x00e8b910u, bst_update, "update phases (Boosters: keys, game speed, max gil)"},                                   \
 	{0x00b6c620u, bst_gil_add, "gil + delta (Boosters: max gil keeps the real gil)"},                                  \
@@ -992,7 +1151,21 @@ static void XRC_CC m_tree_visible(XCtx *c) {
 	{0x00b34e90u, bst_drop_entry, "an enemy's drop entry (Boosters: item drops, its chance)"},                                   \
 	{0x0046e6b0u, bst_add_hp, "battle HP change (Boosters: one-hit kills)"},                                          \
 	{0x004b8270u, bst_param, "battle parameter recompute (Boosters: max stats)"},                                      \
-	{0x00f061e0u, m_tree_visible, "AABB tree visible objects (XRC_NEAR_DIST: every object near the camera listed)"},
+	{0x00f061e0u, m_tree_visible, "AABB tree visible objects (XRC_NEAR_DIST: every object near the camera listed)"}, \
+	{0x00fde950u, cb_dof_setup, "cutscene DepthOfFieldClip: setup (XRC_CUTSCENE_BLUR=0: off)"},                        \
+	{0x00fdf120u, cb_dof_frame, "cutscene DepthOfFieldClip: each frame (XRC_CUTSCENE_BLUR=0: off)"},                     \
+	{0x00fdf1c0u, cb_dof_end, "cutscene DepthOfFieldClip: end (XRC_CUTSCENE_BLUR=0: off)"},                              \
+	{0x00fe3cf0u, cb_blur_setup, "cutscene BlurClip: setup (XRC_CUTSCENE_BLUR=0: off)"},                                 \
+	{0x00fe4230u, cb_blur_frame, "cutscene BlurClip: each frame (XRC_CUTSCENE_BLUR=0: off)"},                            \
+	{0x00fe42d0u, cb_blur_end, "cutscene BlurClip: end (XRC_CUTSCENE_BLUR=0: off)"},                                   \
+	{0x00b0d9f0u, cb_dof_set, "scene depth of field block set (XRC_CUTSCENE_BLUR=0: off from a cutscene clip)"},             \
+	{0x00b0da50u, cb_blur_set, "scene blur block set (XRC_CUTSCENE_BLUR=0: off from a cutscene clip)"}, \
+	{0x009b5720u, gm_update, "the main menu's per-frame update (GUI Scale: not in the main menu)"}, \
+	{0x00d3ece0u, fld_update, "a per-frame update of the field's gameplay (GUI Scale: the field's part only then)"}, \
+	{0x006b84e0u, pj_project, "a 3D point projected to the UI (GUI Scale, ultrawide HUD: which draws are world-attached)"}, \
+	{0x00c09f80u, bt_update, "the battle HUD's per-frame update (GUI Scale, ultrawide HUD: the battle HUD is up)"}, \
+	{0x00c19f30u, tb_place, "a world-attached label placed: the target's info box (ultrawide HUD: its clamp)"}, \
+	{0x008dd030u, tb_position, "a widget's position set (ultrawide HUD: the target box's clamp widened)"},
 
 #ifdef XRC_FRAME_LIMIT
 const XrcManual xrc_manual_game[] = {
