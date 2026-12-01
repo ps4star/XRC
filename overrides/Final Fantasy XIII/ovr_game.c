@@ -100,11 +100,13 @@ static void fl_release(XCtx *c) {
 }
 /* 00e8d490 (thiscall (out)): the last frame's time, in 1/300000 s units -- over 60 fps, the releases' interval in whole
  * 1/rate s ticks (at least one; at most a quarter second: the main loop caps it lower) */
+static void bc_live(XCtx *c);
 static void XRC_CC fps_step(XCtx *c) {
 	static XFn orig;
 	u32 out = M32(c->esp + 4);
 	int r;
 	if (!orig) orig = xrc_translation_of(0x00e8d490u);
+	bc_live(c); /* (Better Camera: once a frame, at its start -- the option changed: the camera set up again) */
 	orig(c); /* (its own: the ring's lock, the result -- kept at 60) */
 	if ((r = fl_rate()) > 61 && fl_rel[1] && fl_rel[0] > fl_rel[1]) {
 		double ticks = (double)(fl_rel[0] - fl_rel[1]) * (double)r / 1e7;
@@ -1139,6 +1141,93 @@ static void XRC_CC tb_position(XCtx *c) {
 	if (tb_in) xrc_pj_clamp(M32(c->esp + 8));
 	orig(c);
 }
+/* Better Camera (2026-12-01; XRC_BETTER_CAMERA=1, live: launcher Audio & Controls > Better Camera, in-game menu). The
+ * field camera follows the leader from a few degrees to the side: each exploration camera record (fieldcamera.wdb,
+ * 39 floats; 00636090 picks one by name for the area -- "fc_pc_common" when none -- and keeps it at [this + 0xbc]; the
+ * camera reads it there every frame) has an angle offset in its word 3 (0.145 most, 0.15 boss areas, 0.17 one), which
+ * keeps the leader left of centre. With the option on, each record the camera has picked gets an offset of 0 in memory
+ * (its own value kept: restored when the option goes off again), so the leader is in the middle of the screen and the
+ * camera turns about them. The game's files are not touched; the resident table stays loaded the whole session, and a
+ * record is only written while it still holds one of the two values (bc_set).
+ * The camera takes the offset from its record only when it sets itself up (00629910: the record's words to 006297c0,
+ * which stores the offset at [cam + 0x3a0] and [cam + 0x258] as they are -- no easing). So after a change, and after a
+ * record is picked with the option on, the next frame (00e8d490, the main loop's frame time: fps_step / bc_frame) runs that setup again on the field camera ([027ff554], as the
+ * game's own command at 00bcca10 does): the camera snaps to the new angle at once. XRC_BETTER_CAMERA_LOG=1 (tools):
+ * each record, each refresh. */
+#define BC_OFF 0x0cu /* (word 3) */
+static struct { u32 rec; float own; } bc_recs[32];
+static int bc_n, bc_on = -1, bc_refresh, bc_lg = -1;
+static unsigned bc_g;
+#define BC_CAM 0x027ff554u /* the field camera */
+static void bc_set(int i, int on) {
+	float v, want = on ? 0.0f : bc_recs[i].own;
+	memcpy(&v, xrc_mem + bc_recs[i].rec + BC_OFF, 4);
+	if (v == want) return;
+	if (v != 0.0f && v != bc_recs[i].own) { bc_recs[i] = bc_recs[--bc_n]; return; } /* (not the record any more) */
+	memcpy(xrc_mem + bc_recs[i].rec + BC_OFF, &want, 4);
+}
+static int bc_ptr(u32 p) { return p >= 0x10000u && p < 0xfff00000u && !(p & 3); }
+static void bc_live(XCtx *c) { /* (each frame, c: the option changed in the in-game menu -- the camera set up again) */
+	int i;
+	if (bc_lg < 0) bc_lg = xrc_getenv("XRC_BETTER_CAMERA_LOG") != 0;
+	{ /* (tools, tests: XRC_BETTER_CAMERA_FLIP=S -- the option flipped every S seconds, as the in-game menu does) */
+		static double flip = -1; static unsigned long long next;
+#ifndef XRC_BETTER_CAMERA_FLIP_DEFAULT /* (a test build: -DXRC_BETTER_CAMERA_FLIP_DEFAULT=5 -- flips with no setting) */
+#define XRC_BETTER_CAMERA_FLIP_DEFAULT 0
+#endif
+		if (flip < 0) { const char *e = xrc_tool_env("XRC_BETTER_CAMERA_FLIP"); flip = e ? atof(e) : XRC_BETTER_CAMERA_FLIP_DEFAULT; }
+		if (flip > 0 && c) {
+			unsigned long long now = xrc_now_us();
+			if (!next) next = now + (unsigned long long)(flip * 1e6);
+			else if (now >= next) { next = now + (unsigned long long)(flip * 1e6); xrc_setenv("XRC_BETTER_CAMERA", bc_on == 1 ? "0" : "1", 1); if (bc_lg) xrc_log("xrc: better camera: test flip\n"); }
+		}
+	}
+	if (bc_on < 0 || XRC_ENV_CHANGED(bc_g)) {
+		const char *e = xrc_getenv("XRC_BETTER_CAMERA");
+		int on = e && *e == '1';
+		if (bc_on >= 0 && on != bc_on) bc_refresh = 1;
+		bc_on = on;
+		for (i = bc_n - 1; i >= 0; i--) bc_set(i, bc_on);
+	}
+	if (bc_refresh && c) {
+		u32 cam = M32(BC_CAM), rec, eax = c->eax, ecx = c->ecx, edx = c->edx;
+		bc_refresh = 0;
+		if (!bc_ptr(cam) || !bc_ptr(M32(cam + 0x158)) || !bc_ptr(rec = M32(cam + 0xbc))) { /* (no field camera now) */
+			if (bc_lg) xrc_log("xrc: better camera: no field camera now (%08x)\n", cam);
+			return;
+		}
+		for (i = 0; i < bc_n && bc_recs[i].rec != rec; i++) {}
+		if (i == bc_n) { /* (a record not picked through 00636090: left alone) */
+			if (bc_lg) xrc_log("xrc: better camera: camera %08x has record %08x, not one it picked: left alone\n", cam, rec);
+			return;
+		}
+		c->ecx = cam;
+		xrc_call_guest(c, 0x00629910u, 0, 0);
+		c->eax = eax; c->ecx = ecx; c->edx = edx;
+		if (bc_lg) xrc_log("xrc: better camera: camera %08x set up again (%s)\n", cam, bc_on ? "centred" : "the game's angle");
+	}
+}
+static void XRC_CC bc_select(XCtx *c) {
+	static XFn orig;
+	u32 t = c->ecx, rec;
+	float v;
+	int i;
+	if (!orig) orig = xrc_translation_of(0x00636090u);
+	orig(c);
+	bc_live(0);
+	rec = M32(t + 0xbc);
+	if (!bc_ptr(rec)) return;
+	for (i = 0; i < bc_n && bc_recs[i].rec != rec; i++) {}
+	if (i == bc_n) {
+		memcpy(&v, xrc_mem + rec + BC_OFF, 4);
+		if (!(v > -1.0f && v < 1.0f)) return; /* (an angle offset: radians, small) */
+		if (bc_n == 32) bc_n--; /* (the last one makes room: they stay as set) */
+		bc_recs[bc_n].rec = rec; bc_recs[bc_n].own = v; i = bc_n++;
+		if (bc_lg) xrc_log("xrc: better camera: camera %08x record %08x offset %g (%s)\n", t, rec, v, bc_on ? "now 0" : "kept");
+	}
+	bc_set(i, bc_on);
+	if (bc_on) bc_refresh = 1; /* (the camera may have set itself up from it already: again, next frame) */
+}
 #define BOOSTERS                                                                                                       \
 	{0x00e8b910u, bst_update, "update phases (Boosters: keys, game speed, max gil)"},                                   \
 	{0x00b6c620u, bst_gil_add, "gil + delta (Boosters: max gil keeps the real gil)"},                                  \
@@ -1165,7 +1254,8 @@ static void XRC_CC tb_position(XCtx *c) {
 	{0x006b84e0u, pj_project, "a 3D point projected to the UI (GUI Scale, ultrawide HUD: which draws are world-attached)"}, \
 	{0x00c09f80u, bt_update, "the battle HUD's per-frame update (GUI Scale, ultrawide HUD: the battle HUD is up)"}, \
 	{0x00c19f30u, tb_place, "a world-attached label placed: the target's info box (ultrawide HUD: its clamp)"}, \
-	{0x008dd030u, tb_position, "a widget's position set (ultrawide HUD: the target box's clamp widened)"},
+	{0x008dd030u, tb_position, "a widget's position set (ultrawide HUD: the target box's clamp widened)"}, \
+	{0x00636090u, bc_select, "the field camera picks its record (Better Camera: its angle offset 0)"},
 
 #ifdef XRC_FRAME_LIMIT
 const XrcManual xrc_manual_game[] = {
@@ -1177,6 +1267,13 @@ const XrcManual xrc_manual_game[] = {
 	{0x00e8d5a0u, xo_00e8d5a0, "frame due (fast: a minimum of idle work)"},
 };
 #else
-const XrcManual xrc_manual_game[] = {BOOSTERS {0x00e8d5a0u, xo_00e8d5a0, "frame due (fast: a minimum of idle work)"}};
+static void XRC_CC bc_frame(XCtx *c) { /* (00e8d490, once a frame -- fps_step with XRC_FRAME_LIMIT) */
+	static XFn orig;
+	if (!orig) orig = xrc_translation_of(0x00e8d490u);
+	bc_live(c);
+	orig(c);
+}
+const XrcManual xrc_manual_game[] = {BOOSTERS {0x00e8d5a0u, xo_00e8d5a0, "frame due (fast: a minimum of idle work)"},
+	{0x00e8d490u, bc_frame, "the frame time (Better Camera: once a frame)"}};
 #endif
 const unsigned xrc_manual_game_n = sizeof xrc_manual_game / sizeof xrc_manual_game[0];

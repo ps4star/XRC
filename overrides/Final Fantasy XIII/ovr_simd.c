@@ -2051,7 +2051,7 @@ void XRC_CC xo_0101a95d(XCtx *c) {
 	if (md == 2 || n < 32u) { orig(c); return; }
 	if (r) m = n - (16u - r); /* (the second pass's size: the head done) */
 	if (md == 1) {
-		static const u8 zero[4096];
+		static const u8 zero[4096] = {0}; /* (initialised: newer Clang rejects a const left default-initialised) */
 		u32 k;
 		orig(c);
 		if (c->eax != d || c->ecx != 0 || c->edx != (m & 0x7fu)) {

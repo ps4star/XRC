@@ -32,7 +32,7 @@
 01011d90	wrapped	qsort (ovr_crt_sort.c: native for known comparators)
 00e8d220	wrapped	the frame pacer tick (ovr_game.c: XRC_FRAME_LIMIT builds replace it)
 00e8d560	wrapped	the main thread's frame wait (ovr_game.c: XRC_FRAME_LIMIT builds release it at once if due)
-00e8d490	wrapped	the frame time (ovr_game.c: XRC_FRAME_LIMIT builds, XRC_FPS over 60 steps 1/rate s ticks)
+00e8d490	wrapped	the frame time (ovr_game.c: XRC_FRAME_LIMIT builds, XRC_FPS over 60 steps 1/rate s ticks; Better Camera once a frame)
 00ba7580	wrapped	a facial joint's blend (ovr_game.c: XRC_FPS over 60 scales it by the step -- lip sync)
 00e8b910	wrapped	the update phases with the step (ovr_game.c Boosters: game speed, max gil)
 0046e6b0	wrapped	a battle character's HP change (ovr_game.c Boosters: one-hit kills)
@@ -214,3 +214,4 @@
 008dd030	wrapped	a widget's position set (ovr_game.c tb_position: the ultrawide HUD -- the target box's clamp widened)
 00c09f80	wrapped	the battle HUD's per-frame update (ovr_game.c bt_update: GUI Scale, ultrawide HUD -- the battle HUD is up; a vtable call the profile devirtualizes)
 00c19f30	wrapped	a world-attached label placed (ovr_game.c tb_place: the ultrawide HUD -- the target box's clamp; a devirtualized vtable call)
+00636090	wrapped	the field camera picks its fieldcamera.wdb record (ovr_game.c bc_select: Better Camera)
