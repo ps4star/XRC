@@ -1167,8 +1167,11 @@ static void bc_set(int i, int on) {
 	memcpy(xrc_mem + bc_recs[i].rec + BC_OFF, &want, 4);
 }
 static int bc_ptr(u32 p) { return p >= 0x10000u && p < 0xfff00000u && !(p & 3); }
+static void cd_live(void); /* (Camera Damping, below) */
+static void as_frame(XCtx *c); /* (Airship, below) */
 static void bc_live(XCtx *c) { /* (each frame, c: the option changed in the in-game menu -- the camera set up again) */
 	int i;
+	if (c) { cd_live(); as_frame(c); }
 	if (bc_lg < 0) bc_lg = xrc_getenv("XRC_BETTER_CAMERA_LOG") != 0;
 	{ /* (tools, tests: XRC_BETTER_CAMERA_FLIP=S -- the option flipped every S seconds, as the in-game menu does) */
 		static double flip = -1; static unsigned long long next;
@@ -1207,6 +1210,38 @@ static void bc_live(XCtx *c) { /* (each frame, c: the option changed in the in-g
 		if (bc_lg) xrc_log("xrc: better camera: camera %08x set up again (%s)\n", cam, bc_on ? "centred" : "the game's angle");
 	}
 }
+/* Camera Damping (XRC_CAMERA_DAMPING=0: off; on by default = the game's camera). The field camera ([027ff554]) does not
+ * draw from where its controller puts it: once a frame (00628070) the drawn camera moves only a share of the way
+ * to that pose, the share from [cam + 0x3d8 .. 0x3e4] (fieldcamera.wdb words 9..12, ~1 %, by direction and mode) -- the
+ * drift after the stick is let go, the lag behind a running leader. And its distance to the leader ([cam + 0x26c])
+ * walks to a preset (00623b20 from 006304d0) at the speed [cam + 0x408]: far while the leader moves (that one set
+ * at once), near when they stand still -- the slow zoom in after stopping. Off: the four shares held at 1 (the drawn
+ * camera is the controller's pose each frame) and the speed at 0 (the distance stays where it is). Only the camera's
+ * own copies are changed (set up from its record, 0062b820), each frame; the game's values come back when the option
+ * is on again. Turning, collisions and the game's own cuts unchanged. */
+static int cd_on = -1;
+static unsigned cd_g;
+static const u32 cd_off[5] = {0x3d8u, 0x3dcu, 0x3e0u, 0x3e4u, 0x408u};
+static const float cd_want[5] = {1.0f, 1.0f, 1.0f, 1.0f, 0.0f};
+static struct { u32 cam; float own[5]; int held; } cd_k;
+static void cd_live(void) {
+	u32 cam = M32(BC_CAM);
+	int i;
+	if (cd_on < 0 || XRC_ENV_CHANGED(cd_g)) { const char *e = xrc_getenv("XRC_CAMERA_DAMPING"); cd_on = !(e && *e == '0'); }
+	if (!bc_ptr(cam) || !bc_ptr(M32(cam + 0x158)) || !bc_ptr(M32(cam + 0xbc))) return; /* (no field camera now) */
+	if (cd_k.cam != cam) { cd_k.cam = cam; cd_k.held = 0; }
+	for (i = 0; i < 5; i++) {
+		float v;
+		u32 a = cam + cd_off[i];
+		memcpy(&v, xrc_mem + a, 4);
+		if (!cd_on) {
+			if (v != cd_want[i]) { cd_k.own[i] = v; cd_k.held |= 1 << i; memcpy(xrc_mem + a, &cd_want[i], 4); } /* (the game's value: kept) */
+		} else if (cd_k.held & (1 << i)) {
+			if (v == cd_want[i]) memcpy(xrc_mem + a, &cd_k.own[i], 4); /* (still ours: the game's back) */
+			cd_k.held &= ~(1 << i);
+		}
+	}
+}
 static void XRC_CC bc_select(XCtx *c) {
 	static XFn orig;
 	u32 t = c->ecx, rec;
@@ -1227,6 +1262,215 @@ static void XRC_CC bc_select(XCtx *c) {
 	}
 	bc_set(i, bc_on);
 	if (bc_on) bc_refresh = 1; /* (the camera may have set itself up from it already: again, next frame) */
+}
+/* Airship (2026-12-03; XRC_AIRSHIP=1, off by default; launcher Gameplay > Airship, in-game menu GAMEPLAY). Chapter 13's
+ * two portals in Orphan's Cradle (zone 29) -- "Warp to Gran Pulse?" and "Warp to the Seventh Ark?", Yes/No -- become
+ * a list of the game's areas once the Crystarium is at its last stage (Party capacity level, [G + 0x258c], 10: the
+ * game's end): the portal's warp takes the party to the area chosen. The in-game menu's RETURN TO ORPHAN'S CRADLE row
+ * (shown away from zone 29 while it is on and unlocked) takes them back to the portal they used.
+ * How the game does it (its scripts: Java class files, zone/z029/scr010.clb etc., in white_scr; decrypted with the
+ * key in their first 8 bytes): the portal asks through fld/com.sfCallAskChoiceWindow -> the native
+ * Window.showMessageWindow (00be7420) with one string "title|item|item" of text ids; the answer from
+ * Window.getSelectedItemIndex (00be7ce0) -- 0 (Yes) sets the portal's flag, its warp cinema runs, and its end calls
+ * cmn/common.sfStartScriptZoneJumpModeGP("changeZone21" or "changeZone19", 29): Party work 2 = 29 (the zone the party
+ * comes from), then White.startCinema (00be33d0) of that name -- the resident script table's changeZoneNN runs
+ * sfZoneJump_ZoneNNN = Zone.doJump(NN). The new zone's entry script places the party by work 2 (scr255
+ * sfGetZoneInitPosByZoneJumpFrom: 255 = the waystone's spot, as the Cie'th stone teleports use; 29 = the portal).
+ * Here: the list's string replaces the portal's (the waystones' "Where would you like to go?", the resident area names
+ * $m_res_mn_mNN -- every language's own, and their Cancel); the area picked answers Yes; the cinema's name is
+ * changed to the area's changeZoneNN and work 2 to its entry. Back: work 2 = 21 or 19 (Orphan's Cradle's entries
+ * from Gran Pulse and the Seventh Ark: in front of the portal) and Zone.doJump's own call (0080bcb0: 29, 4) once the
+ * zone is idle in the field (Zone state 3, 0080d100).
+ * The game's VM: a native gets the VM ([esp + 4]); its stack pointer at [vm + 0x114] -- 8-byte slots (u16 type, u32
+ * value; a string's value its char pointer), the last argument first. XRC_AIRSHIP_LOG=1 (tools): what it does. */
+#define AS_G 0x0282b230u      /* (the game's party/progress data) */
+#define AS_ZMGR 0x02811190u   /* (the zone manager) */
+#define AS_WORK(i) (M32(AS_G) + 0xd20u + 4u * (u32)(i))
+typedef struct { unsigned char zone, from, area; } AsDest; /* (from: work 2 in the new zone; area: $m_res_mn_mNN) */
+/* the Gran Pulse portal: Gran Pulse's areas (the waystones' spots) and Eden; the Seventh Ark portal: Cocoon's */
+static const AsDest as_pulse[] = {{21, 255, 14}, {23, 255, 15}, {20, 255, 13}, {22, 255, 16}, {24, 255, 17}, {26, 255, 18},
+	{27, 255, 19}, {30, 23, 20}, {19, 29, 21}};
+/* (no Cocoon zones: their entry scripts start story or debug states -- Hanging Edge sets the scenario flag to 239 and the
+ * party to Lightning + Sazh -- which would break a finished save; Gran Pulse's zones are the waystones' own, safe to revisit) */
+static int as_on = -1, as_lg = -1, as_menu, as_pick = -1, as_back = 21;
+static unsigned as_g;
+static volatile int as_return; /* (the in-game menu's row: xrc_airship_return) */
+static const char *as_test_name; /* (tools: XRC_AIRSHIP_TEST_AS's window, picked as the portal's) */
+static u32 as_str[2], as_cine[64];
+static int as_ok_ptr(u32 p) { return p >= 0x10000u && p < 0xfff00000u; }
+static int as_is(u32 p, const char *s) { /* (a guest string equal to s) */
+	size_t n = strlen(s) + 1;
+	return as_ok_ptr(p) && memcmp(xrc_mem + p, s, n) == 0;
+}
+static u32 as_guest_str(const char *s) { /* (never freed; 16 zero bytes before it, as a string's header would be) */
+	u32 n = (u32)strlen(s) + 1, p = xrc_alloc(n + 16, 16) + 16;
+	memset(xrc_mem + p - 16, 0, 16);
+	memcpy(xrc_mem + p, s, n);
+	return p;
+}
+/* the VM's argument slot (from its stack pointer, the last argument first) holding the string s: its offset, or -1.
+ * A slot: u16 type (5 a string, 2 an int), u16 a string's length, u32 its value (a string: the char pointer). */
+#define AS_SLOTS 12
+static int as_slot(u32 sp, const char *s) {
+	int i;
+	for (i = 0; i < AS_SLOTS; i++) {
+		u32 o = sp + 8u * (u32)i;
+		if ((M32(o) & 0xffffu) == 5u && as_is(M32(o + 4), s)) return (int)(8 * i);
+	}
+	return -1;
+}
+static void as_slot_set(u32 sp, int off, u32 str) { /* (a string slot's value: str, its length too) */
+	u32 o = sp + (u32)off;
+	M32(o) = (M32(o) & 0xffffu) | (u32)strlen((const char *)xrc_mem + str) << 16;
+	M32(o + 4) = str;
+}
+static int as_active(void) {
+	u32 g = M32(AS_G);
+	if (as_on < 0 || XRC_ENV_CHANGED(as_g)) { const char *e = xrc_getenv("XRC_AIRSHIP"); as_on = e && *e == '1'; }
+	if (as_lg < 0) as_lg = xrc_tool_env("XRC_AIRSHIP_LOG") != 0;
+	return as_on && as_ok_ptr(g) && (int)M32(g + 0x258cu) >= 10;
+}
+/* (the in-game menu, xrc_menu.c: its row shown -- away from the portals' zone, on and unlocked -- and pressed) */
+int xrc_airship_can_return(void) {
+	u32 g = M32(AS_G);
+	return as_active() && M32(g + 0x1d68u) != 29u;
+}
+void xrc_airship_return(void) { as_return = 1; }
+static const AsDest *as_list(int m, int *n) { /* (both portals: the same list) */
+	(void)m;
+	*n = (int)(sizeof as_pulse / sizeof as_pulse[0]);
+	return as_pulse;
+}
+static void as_log_slots(const char *what, u32 sp) { /* (tools, XRC_AIRSHIP_LOG=1: a native's string arguments) */
+	char b[600];
+	int i, k = snprintf(b, sizeof b, "xrc: airship: %s:", what);
+	for (i = 0; i < AS_SLOTS && k < (int)sizeof b - 80; i++) {
+		u32 o = sp + 8u * (u32)i;
+		if ((M32(o) & 0xffffu) == 5u && as_ok_ptr(M32(o + 4))) k += snprintf(b + k, sizeof b - (size_t)k, " [%.60s]", (const char *)xrc_mem + M32(o + 4));
+		else k += snprintf(b + k, sizeof b - (size_t)k, " %x:%x", M32(o) & 0xffffu, M32(o + 4));
+	}
+	xrc_log("%s zone %u\n", b, M32(M32(AS_G) + 0x1d68u));
+}
+static void XRC_CC as_window(XCtx *c) { /* (00be7420 Window.showMessageWindow: the portal's question) */
+	static XFn orig;
+	u32 vm = M32(c->esp + 4), sp;
+	if (!orig) orig = xrc_translation_of(0x00be7420u);
+	if (as_ok_ptr(vm) && as_ok_ptr(sp = M32(vm + 0x114u)) && as_active()) {
+		int m = 0, it = -1;
+		if (as_lg) as_log_slots("window", sp);
+		static const char *tst = (const char *)-1; /* (tools: XRC_AIRSHIP_TEST_AS=ID -- the choice window ID as the Gran Pulse portal's, anywhere) */
+		if (tst == (const char *)-1) tst = xrc_tool_env("XRC_AIRSHIP_TEST_AS");
+		if (tst) {
+			int k;
+			for (k = 0; k < AS_SLOTS; k++) {
+				u32 o = sp + 8u * (u32)k, q = M32(o + 4);
+				if ((M32(o) & 0xffffu) == 5u && as_ok_ptr(q) && !strncmp((const char *)xrc_mem + q, tst, strlen(tst)) && xrc_mem[q + strlen(tst)] == '|') { it = 8 * k; m = 1; as_test_name = tst; }
+			}
+		}
+		if (!m && M32(M32(AS_G) + 0x1d68u) == 29u) {
+			if ((it = as_slot(sp, "$m_z029fl_grap|$m_z029fl_sl001|$m_z029fl_sl002")) >= 0 && as_slot(sp, "$m_z029fl_grap") >= 0) m = 1;
+			else if ((it = as_slot(sp, "$m_z029fl_eark|$m_z029fl_sl001|$m_z029fl_sl002")) >= 0 && as_slot(sp, "$m_z029fl_eark") >= 0) m = 2;
+		}
+		if (m) {
+			if (!as_str[m - 1]) {
+				char b[512];
+				int n, i, k = snprintf(b, sizeof b, "$m_res_fl_tlp01");
+				const AsDest *d = as_list(m, &n);
+				for (i = 0; i < n; i++) k += snprintf(b + k, sizeof b - (size_t)k, "|$m_res_mn_m%02d", d[i].area);
+				snprintf(b + k, sizeof b - (size_t)k, "|$m_res_fl_tla02");
+				as_str[m - 1] = as_guest_str(b);
+			}
+			as_slot_set(sp, it, as_str[m - 1]);
+			as_menu = m;
+			as_pick = -1;
+			if (as_lg) xrc_log("xrc: airship: the %s portal's list\n", m == 1 ? "Gran Pulse" : "Seventh Ark");
+		}
+	}
+	orig(c);
+}
+static void XRC_CC as_selected(XCtx *c) { /* (00be7ce0 Window.getSelectedItemIndex: the answer) */
+	static XFn orig;
+	u32 vm = M32(c->esp + 4), sp;
+	int mine = 0;
+	if (!orig) orig = xrc_translation_of(0x00be7ce0u);
+	if (as_menu && as_ok_ptr(vm) && as_ok_ptr(sp = M32(vm + 0x114u)))
+		mine = (M32(sp) & 0xffffu) == 5u && as_is(M32(sp + 4), as_test_name ? as_test_name : as_menu == 1 ? "$m_z029fl_grap" : "$m_z029fl_eark");
+	orig(c);
+	if (mine && as_ok_ptr(sp = M32(vm + 0x114u))) {
+		int n, k = (int)M32(sp + 4);
+		as_list(as_menu, &n);
+		if (k >= 0 && k < n) { as_pick = as_menu * 100 + k; M32(sp + 4) = 0; } /* (Yes: the warp) */
+		else { as_pick = -1; M32(sp + 4) = 1; } /* (Cancel: No) */
+		if (as_lg) xrc_log("xrc: airship: picked %d (%s)\n", k, as_pick >= 0 ? "warp" : "cancel");
+		as_menu = 0;
+	}
+}
+static void XRC_CC as_cinema(XCtx *c) { /* (00be33d0 White.startCinema: the warp's zone jump) */
+	static XFn orig;
+	u32 vm = M32(c->esp + 4), sp;
+	if (!orig) orig = xrc_translation_of(0x00be33d0u);
+	if (as_lg < 0) as_lg = xrc_tool_env("XRC_AIRSHIP_LOG") != 0;
+	if (as_ok_ptr(vm) && as_ok_ptr(sp = M32(vm + 0x114u))) {
+		if (as_lg > 0) as_log_slots("cinema", sp);
+		if (as_pick >= 0 && (M32(M32(AS_G) + 0x1d68u) == 29u || as_test_name)) {
+			int s = as_slot(sp, "changeZone21"), n;
+			if (s < 0) s = as_slot(sp, "changeZone19");
+			if (s < 0 && as_test_name) { /* (the test: any zone jump) */
+				int k;
+				for (k = 0; k < AS_SLOTS && s < 0; k++) {
+					u32 o = sp + 8u * (u32)k;
+					if ((M32(o) & 0xffffu) == 5u && as_ok_ptr(M32(o + 4)) && !strncmp((const char *)xrc_mem + M32(o + 4), "changeZone", 10)) s = 8 * k;
+				}
+			}
+			if (s >= 0) {
+				const AsDest *d = as_list(as_pick / 100, &n), *t = &d[as_pick % 100];
+				if (!as_cine[t->zone]) { char b[24]; snprintf(b, sizeof b, "changeZone%02d", t->zone); as_cine[t->zone] = as_guest_str(b); }
+				as_slot_set(sp, s, as_cine[t->zone]);
+				M32(AS_WORK(2)) = t->from;
+				as_back = as_pick / 100 == 1 ? 21 : 19;
+				if (as_lg) xrc_log("xrc: airship: to zone %d (entry %d)\n", t->zone, t->from);
+				as_pick = -1;
+			}
+		}
+	}
+	orig(c);
+}
+static void as_frame(XCtx *c) { /* (each frame: the menu's RETURN TO ORPHAN'S CRADLE) */
+	static int tst = -1, tst_back = -1; /* (tools tests: XRC_AIRSHIP_TEST=N:E -- zone N, entry E, 20 s after the field is
+	                                       idle; XRC_AIRSHIP_TEST_BACK=1 -- then the return, 20 s after that zone is idle) */
+	static unsigned long long t0;
+	u32 zm, eax, ecx, edx, args[2], zone;
+	if (tst < 0) { const char *e = xrc_tool_env("XRC_AIRSHIP_TEST"); tst = e ? atoi(e) : 0; tst_back = xrc_tool_env("XRC_AIRSHIP_TEST_BACK") != 0; }
+	if (!as_return && !tst && !tst_back) return;
+	if (!as_active() || !as_ok_ptr(zm = M32(AS_ZMGR))) { as_return = 0; return; }
+	eax = c->eax; ecx = c->ecx; edx = c->edx;
+	c->ecx = zm;
+	if (xrc_call_guest(c, 0x0080d100u, 0, 0) != 3u) { c->eax = eax; c->ecx = ecx; c->edx = edx; t0 = 0; return; } /* (not idle in the field) */
+	c->eax = eax; c->ecx = ecx; c->edx = edx;
+	zone = M32(M32(AS_G) + 0x1d68u);
+	if (!as_return) { /* (a test's step: after 20 s idle) */
+		if (tst == 0 && zone == 29u) return;
+		if (!t0) { t0 = xrc_now_us(); xrc_log("xrc: airship: test: zone %u idle, Crystarium stage %u\n", zone, M32(M32(AS_G) + 0x258cu)); }
+		if (xrc_now_us() - t0 < 20000000ull) return;
+		t0 = 0;
+		if (tst) {
+			const char *f = strchr(xrc_tool_env("XRC_AIRSHIP_TEST"), ':');
+			args[0] = (u32)tst; M32(AS_WORK(2)) = f ? (u32)atoi(f + 1) : 0u;
+			tst = 0;
+			goto jump;
+		}
+		tst_back = 0;
+		as_return = 1;
+	}
+	as_return = 0;
+	if (zone == 29u) return;
+	args[0] = 29; M32(AS_WORK(2)) = (u32)as_back;
+jump:
+	args[1] = 4;
+	xrc_log("xrc: airship: zone jump to %u (entry %u) from %u\n", args[0], M32(AS_WORK(2)), zone);
+	c->ecx = zm;
+	xrc_call_guest(c, 0x0080bcb0u, 2, args);
+	c->eax = eax; c->ecx = ecx; c->edx = edx;
 }
 #define BOOSTERS                                                                                                       \
 	{0x00e8b910u, bst_update, "update phases (Boosters: keys, game speed, max gil)"},                                   \
@@ -1255,7 +1499,10 @@ static void XRC_CC bc_select(XCtx *c) {
 	{0x00c09f80u, bt_update, "the battle HUD's per-frame update (GUI Scale, ultrawide HUD: the battle HUD is up)"}, \
 	{0x00c19f30u, tb_place, "a world-attached label placed: the target's info box (ultrawide HUD: its clamp)"}, \
 	{0x008dd030u, tb_position, "a widget's position set (ultrawide HUD: the target box's clamp widened)"}, \
-	{0x00636090u, bc_select, "the field camera picks its record (Better Camera: its angle offset 0)"},
+	{0x00636090u, bc_select, "the field camera picks its record (Better Camera: its angle offset 0)"}, \
+	{0x00be7420u, as_window, "script native Window.showMessageWindow (Airship: the portal's list)"}, \
+	{0x00be7ce0u, as_selected, "script native Window.getSelectedItemIndex (Airship: the area picked)"}, \
+	{0x00be33d0u, as_cinema, "script native White.startCinema (Airship: the portal's zone jump)"},
 
 #ifdef XRC_FRAME_LIMIT
 const XrcManual xrc_manual_game[] = {
