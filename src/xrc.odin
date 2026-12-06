@@ -61,6 +61,9 @@ Xlat :: struct {
 	cur:     int, // the index of the instruction being emitted
 	cur_addr: u32,
 	direct:  [dynamic]u32, // the translations this one calls directly (XCALLD: declared before it)
+	xm_named: u8, // (XRC_XMASK: the xmm registers its text names -- X, XI, c->x -- its direct callees, anything unknown)
+	xm_callees: [dynamic]u32,
+	xm_unknown: bool,
 	spin_back: map[u32]bool, // backward jumps of call-free loops with an atomic (spin locks): XRC_SPIN_YIELD
 	inl_back:  map[u32]bool, // backward jumps of loops whose every call is inlined: XRC_INL_PREEMPT (each call was a
 	                         // point where a waiting thread got the GIL -- a loop polling through a getter needs one)
@@ -82,6 +85,22 @@ x_direct_ok: map[u32]bool
 // "fast" overrides (overrides.tsv): a hand-written xo_<addr> in the runtime replaces the function; translated as
 // usual (the reference it is checked against), but direct calls go to xo_<addr>
 x_fast: map[u32]bool
+// Per-call-site xmm sync (XRC_XMASK=0: off -- every direct call moves all the function's xmm registers, as before): a
+// direct call from a function with X locals moves only the registers its callee's call tree can touch (xrc.h
+// XCALLM*S). x_append_function records each function's footprint (X / XI / c->x it names), its direct callees and
+// whether it calls anything unknown (the dispatcher, an override not in data\xmm_free.txt, a callee not translated),
+// and leaves XRC_XM_<callee> in the page text; after every page is translated x_xm_close computes the call trees'
+// masks (x_xm) and the pages are written with the placeholders filled in (x_page_xm_flush).
+x_xm_on: bool
+// XRC_XMASK_ABI=1 (opt-in, with XRC_XMASK): a call to a computed target (a vtable, a function pointer) moves no xmm
+// register -- the 32-bit MSVC ABI (VC9: no __vectorcall) passes and returns nothing in xmm through an address-taken
+// function, and every xmm register is volatile across it, so the caller holds nothing live in them there. An
+// assumption about the code, not an exact translation (a callee reading a register it never set, or a caller reading
+// one after the call before setting it -- garbage either way -- sees other garbage). Constant targets (the CRT's
+// __libm_sse2_* take and return xmm0) still sync.
+x_xm_abi: bool
+x_xm_free: map[u32]u8 // fast overrides that run no guest code, and the xmm registers each reads or writes (data\xmm_free.txt: ADDR [MASK], 0 when left out)
+x_xm: map[u32]u8        // per translated function: the xmm registers it and everything it calls can touch
 // Jump-only functions (x_jump_chunk_plan): map entries that no direct call targets. A direct jmp / jcc to one is
 // followed as part of the function jumping there (a chunk: rx_function), never translated as a tail call into it -- a
 // tail call assumes the stack holds nothing of the jumper's but the return address, which code only ever jumped to
@@ -1187,6 +1206,26 @@ x_rep :: proc(xl: ^Xlat, ins: ^Rx_Ins, kind: string, sz: u8) {
 	}
 	d := fmt.tprintf("u32 _d = (xrc_eflags_sys & XRC_EFL_DF) ? (u32)-%d : %du;", es, es)
 	if ins.inst.flags.rep != .NONE {
+		// rep movs / rep stos forwards (DF clear: always, in MSVC code): the block at once (x_copy_on). movs: memmove, but
+		// when the destination starts inside the source just after it (then copying forwards element by element repeats
+		// the first ones: the loop); stos: memset when the value is one byte repeated, else a forward loop the C compiler
+		// can turn into wide stores. ecx * size over 2 GB: the loop.
+		if x_copy_on() && !ir_mode && (kind == "movs" || kind == "stos") {
+			fast := ""
+			if kind == "movs" {
+				fast = fmt.tprintf("if (XRC_UNL((u32)(r_edi - r_esi) - 1u < _n - 1u)) goto L_%08x; __builtin_memmove(XM + (u32)r_edi, XM + (u32)r_esi, _n); r_esi += _n;", ins.addr + 1)
+			} else if es == 1 {
+				fast = "__builtin_memset(XM + (u32)r_edi, (int)(r_eax & 0xffu), _n);"
+			} else {
+				pat := es == 2 ? "(r_eax & 0xffffu) * 0x10001u" : "r_eax"
+				fast = fmt.tprintf("if (%s == (r_eax & 0xffu) * 0x1010101u) __builtin_memset(XM + (u32)r_edi, (int)(r_eax & 0xffu), _n); else for (u32 _i = 0; _i < r_ecx; _i++) %s(r_edi + %du * _i) = %s;", pat, acc, es, ax)
+			}
+			pf(xl, "    if (!(xrc_eflags_sys & XRC_EFL_DF) && r_ecx <= 0x7fffffffu / %du) { u32 _n = r_ecx * %du; if (_n) { %s r_edi += _n; r_ecx = 0; } } else", es, es, fast)
+			if kind == "movs" {
+				pf(xl, "    L_%08x: { %s while (r_ecx) { %s r_ecx--; } }", ins.addr + 1, d, body) // (ins.addr + 1: no instruction starts there; an inlined copy renames it like its own labels)
+				return
+			}
+		}
 		pf(xl, "    { %s while (r_ecx) { %s r_ecx--;%s } }", d, body, stop)
 	} else {
 		pf(xl, "    { %s %s }", d, body)
@@ -1871,10 +1910,23 @@ x_translate :: proc(a: u32, size: u32, exclude: map[i32]bool = nil, nofl := fals
 		xl.labels[a] = true
 		pf(&xl, "    goto L_%08x;", a)
 	}
+	copy_skip := 0 // (the rest of a copy run already emitted: x_copy_run)
 	spans := make([dynamic][2]int, 0, len(ins), context.temp_allocator) // (each instruction's C: x_sync_plan)
 	for &i, k in ins {
 		xl.cur, xl.cur_addr = k, i.addr
 		span0 := len(xl.b.buf)
+		if copy_skip > 0 { // (its C is the run's, emitted at the run's first instruction)
+			copy_skip -= 1
+			prev_end = i.addr + i.len
+			xl.fl_kind = 0
+			append(&spans, [2]int{span0, span0})
+			if nx := i.addr + i.len; !(nx in decoded) { // (as below: the run ends the decoded body)
+				pf(&xl, "    /* falls through to %08x */", nx)
+				x_tail(&xl, &i, x_hexu(u32(nx)), nx | 0x80000000, stk = nx)
+				spans[len(spans) - 1][1] = len(xl.b.buf)
+			}
+			continue
+		}
 		if i.addr in xl.labels {pf(&xl, "L_%08x:", i.addr)}
 		pf(&xl, "    /* %08x %s %s */", i.addr, rx_mn(&i), inst_op_str(&i))
 		// the flags reach this instruction straight from the one before only when it follows it and is no branch target
@@ -1884,7 +1936,12 @@ x_translate :: proc(a: u32, size: u32, exclude: map[i32]bool = nil, nofl := fals
 		x_bad_reg = false
 		start := len(xl.b.buf)
 		xl.inl_site = false
-		x_emit(&xl, &i)
+		if cn := x_copy_run(&xl, ins[:], k); cn > 0 {
+			x_copy_emit(&xl, ins[:], k, cn)
+			copy_skip = 2 * cn - 1
+		} else {
+			x_emit(&xl, &i)
+		}
 		if x_bad_reg && xl.ok {fail(&xl, "register")}
 		if xl.fl_on && x_fl_verify() && xl.fl_cls[k].known && !xl.fl_cls[k].setter && xl.fl_cls[k].cc < 0 {
 			pf(&xl, "    p_op = cc_op; p_sz = cc_sz; p_a = cc_a; p_b = cc_b; p_r = cc_r; p_cf = cf;")
@@ -2034,6 +2091,7 @@ cmd_xrc :: proc(args: []string) -> int {
 	cur_page: u32 = 0xffffffff
 	n_pages, n_written := 0, 0
 	if out != "" {os.make_directory(out); x_pages_load(out)}
+	x_xm_init(ir_mode)
 	if !ir_mode {
 		// a page at a time on every core (x_par_run: XRC_THREADS), each page's functions in address order into its file;
 		// the report, the table and the manifest are put together here in address order (the output of one thread)
@@ -2062,6 +2120,12 @@ cmd_xrc :: proc(args: []string) -> int {
 		all_recs := make([dynamic]X_Fn_Rec, 0, len(addrs))
 		for &j in jobs {for r in j.recs {append(&all_recs, r)}}
 		slice.sort_by(all_recs[:], proc(x, y: X_Fn_Rec) -> bool {return x.a < y.a})
+		if x_xm_on && out != "" {
+			tm := time.tick_now()
+			x_xm_close(all_recs[:])
+			x_par_run(len(jobs), x_page_xm_flush)
+			x_flush_time += time.tick_since(tm)
+		}
 		for r in all_recs {
 			{
 				a := r.a
@@ -2337,6 +2401,7 @@ x_append_function :: proc(sb: ^strings.Builder, xl: ^Xlat) {
 	// SSE: the xmm registers it uses are locals (XRC_XLOCAL), from c->x at the entry and back to it around calls and
 	// at returns (XRC_XIN_ / XRC_XOUT_: only those it names)
 	xbody := strings.to_string(xl.b)
+	if x_xm_on {x_xm_scan(xl, xbody)} // (XRC_XMASK: its xmm footprint and callees, for x_xm_close)
 	if xl.uses_x {
 		// the X[k] it names (one scan for all eight)
 		named: [8]bool
@@ -2348,6 +2413,11 @@ x_append_function :: proc(sb: ^strings.Builder, xl: ^Xlat) {
 		strings.write_string(sb, " }\n#define XRC_XOUT_ {")
 		for k in 0 ..< 8 {if named[k] {fmt.sbprintf(sb, " c->x[%d] = X[%d];", k, k)}}
 		strings.write_string(sb, " }\n")
+		if x_xm_on {
+			nm: u8 = 0
+			for k in 0 ..< 8 {if named[k] {nm |= 1 << u8(k)}}
+			fmt.sbprintf(sb, "#define XRC_XN_ 0x%02xu\n", nm)
+		}
 	}
 	if xl.uses_ix {strings.write_string(sb, xl.uses_x ? "#define XRC_IXOUT_ XRC_XOUT_\n#define XRC_IXIN_ XRC_XIN_\n" : "#define XRC_IXOUT_\n#define XRC_IXIN_\n")}
 	if xl.dabi {
@@ -2385,9 +2455,50 @@ x_append_function :: proc(sb: ^strings.Builder, xl: ^Xlat) {
 		// replacement makes another match)
 		REN :: [?][2]string{{"XRC_RETURN(", "XRC_RETURNX("}, {"XCALLX(", "XCALLXM("}, {"XCALL(", "XCALLM("}, {"XCALLXD(", "XCALLXMD("},
 			{"XCALLD(", "XCALLMD("}, {"XCALLXDK(", "XCALLXMDK("}, {"XCALLDK(", "XCALLMDK("}, {"XCALLRDK(", "XCALLMRDK("}}
+		// (XRC_XMASK: the direct calls as XCALLM*S, their callee's mask -- a placeholder XRC_XM_<callee> that
+		// x_page_xm_flush fills in once every function is translated; 0x00u / 0xffu at once for an override)
+		RENS :: [?]struct {from, to: string, fn_arg: int} {
+			{"XCALLXD(", "XCALLXMDS(", 3}, {"XCALLD(", "XCALLMDS(", 1}, {"XCALLXDK(", "XCALLXMDKS(", 3},
+			{"XCALLDK(", "XCALLMDKS(", 1}, {"XCALLRDK(", "XCALLMRDKS(", 1},
+		}
 		from := 0
-		for q := 0; q < len(body); q += 1 {
+		scan: for q := 0; q < len(body); q += 1 {
 			if body[q] != 'X' {continue}
+			if x_xm_abi {
+				// (XRC_XMASK_ABI: a computed target's call without the xmm sync: xrc.h XCALLMA / XCALLXMA)
+				ab := strings.has_prefix(body[q:], "XCALL(") ? "XCALLMA(" : strings.has_prefix(body[q:], "XCALLX(") ? "XCALLXMA(" : ""
+				if ab != "" {
+					n := ab == "XCALLMA(" ? len("XCALL(") : len("XCALLX(")
+					if x_xm_computed(body, q + n - 1) {
+						strings.write_string(sb, body[from:q])
+						strings.write_string(sb, ab)
+						q += n - 1
+						from = q + 1
+						continue scan
+					}
+				}
+			}
+			if x_xm_on {
+				for r in RENS {
+					if !strings.has_prefix(body[q:], r.from) {continue}
+					open := q + len(r.from) - 1
+					pe := x_xm_close_paren(body, open)
+					if pe < 0 {break} // (not expected: the plain renaming below)
+					args := body[open + 1:pe]
+					kind, a := x_xm_fn(x_xm_arg(args, r.fn_arg))
+					strings.write_string(sb, body[from:q])
+					strings.write_string(sb, r.to)
+					strings.write_string(sb, args)
+					switch kind {
+					case 'd', 'f': fmt.sbprintf(sb, ", XRC_XM_%08x)", a)
+					case 'o': if m, okf := x_xm_free[a]; okf {fmt.sbprintf(sb, ", 0x%02xu)", m)} else {strings.write_string(sb, ", 0xffu)")}
+					case: strings.write_string(sb, ", 0xffu)")
+					}
+					q = pe
+					from = pe + 1
+					continue scan
+				}
+			}
 			for r in REN {
 				if strings.has_prefix(body[q:], r[0]) {
 					strings.write_string(sb, body[from:q])
@@ -2403,7 +2514,7 @@ x_append_function :: proc(sb: ^strings.Builder, xl: ^Xlat) {
 		strings.write_string(sb, body)
 	}
 	fmt.sbprintf(sb, "}}\n")
-	if xl.uses_x {strings.write_string(sb, "#undef XRC_XIN_\n#undef XRC_XOUT_\n")}
+	if xl.uses_x {strings.write_string(sb, x_xm_on ? "#undef XRC_XIN_\n#undef XRC_XOUT_\n#undef XRC_XN_\n" : "#undef XRC_XIN_\n#undef XRC_XOUT_\n")}
 	if xl.uses_ix {strings.write_string(sb, "#undef XRC_IXIN_\n#undef XRC_IXOUT_\n")}
 }
 
@@ -2495,8 +2606,8 @@ x_par_run :: proc(n: int, fn: proc(i: int)) {
 }
 
 // one page of the translation (x_par_run): its functions translated in address order, the page file written
-X_Fn_Rec :: struct {a: u32, ok: bool, nins: int, reason: string, inl, dv: int}
-X_Page_Job :: struct {page: u32, addrs: []u32, recs: []X_Fn_Rec, changed: bool, line: string}
+X_Fn_Rec :: struct {a: u32, ok: bool, nins: int, reason: string, inl, dv: int, xm_named: u8, xm_unknown: bool, xm_callees: []u32}
+X_Page_Job :: struct {page: u32, addrs: []u32, recs: []X_Fn_Rec, changed: bool, line: string, text: string}
 x_jobs: []X_Page_Job
 x_job_out: string
 x_flush_time: time.Duration
@@ -2510,6 +2621,7 @@ x_page_job :: proc(i: int) {
 		if xl.ok {
 			r.inl, r.dv = xl.n_inlined, xl.n_devirt
 			if x_job_out != "" {x_append_function(&pg, &xl)}
+			if x_xm_on && x_job_out != "" {r.xm_named, r.xm_unknown, r.xm_callees = xl.xm_named, xl.xm_unknown, xl.xm_callees[:]}
 		} else {
 			r.reason = strings.clone(xl.reason)
 		}
@@ -2518,6 +2630,12 @@ x_page_job :: proc(i: int) {
 		delete(xl.labels)
 		delete(xl.direct)
 		free_all(context.temp_allocator)
+	}
+	if x_xm_on && x_job_out != "" {
+		// (XRC_XMASK: written once every function's mask is known, x_page_xm_flush)
+		j.text = strings.clone(strings.to_string(pg))
+		strings.builder_destroy(&pg)
+		return
 	}
 	if x_job_out != "" {
 		tf := time.tick_now()

@@ -245,7 +245,7 @@ stk_decode :: proc(a, size: u32) -> (f: X_Stk_Fn) {
 			} else if t, ok := rx_jump_table(ins[:], k, a, size); ok {
 				for s in t {if j, okj := idx[s]; okj {append(&succ, j)} else {op = {k = .Fail}}}
 			} else {
-				op = {k = .Fail} // (a computed jump out: a tail call through a pointer, or a switch not understood)
+				op = {k = .Fail, arg = 1} // (a computed jump out: a tail call through a pointer, or a switch not understood; arg 1: the audit's mark)
 			}
 		} else if rx_is_jcc(mn) && rel {
 			t := rx_rel_target(&i, 0)
@@ -396,6 +396,9 @@ x_post_call :: proc(xl: ^Xlat, target: u32, ra: u32) -> string {
 //     its caller", 2026-11-22);
 //   - returns (ret) with esp above the entry: it popped what it never pushed -- itself the frame-sharing tail of
 //     another function, listed as one.
+//   - jumps through a pointer (jmp [table + r*4], jmp r: not a switch the translator reads) with esp off its entry: a
+//     switch whose cases lie past the function's map size (a case listed as a function of its own, or a size short),
+//     translated as a tail call through the table (LIGHTNING RETURNS 00736260, 2026-12-01).
 // Every finding is a map entry to fix (the size of the function it belongs to, the false entry removed). Its offsets
 // are only those the data flow knows (a call with an unknown N, an alignment, alloca: unknown from there on), so
 // "none found" is not a proof, but every finding is real.
@@ -445,7 +448,16 @@ stk_audit_fn :: proc(fi: int, out: ^[dynamic]string) {
 				said[at] = true
 				append(out, fmt.aprintf("%08x: %08x returns with esp at %+d from its entry (it popped what it never pushed): another function's tail, not a function", at, a, e))
 			}
-		case .Tail, .Fail:
+		case .Tail:
+		case .Fail:
+			// (a computed jump out -- not a switch the translator reads -- with this function's data still on the stack: a
+			// switch whose cases the map cut off (a case Ghidra listed as a function, caseD_N, or a size short of the cases),
+			// translated as a tail call through the table: it takes a saved register for the return address. LIGHTNING
+			// RETURNS 00736260, 2026-12-01: "call to 00000000" entering gameplay)
+			if op.arg == 1 && e != X_STK_UNK && e != 0 && !(at in said) {
+				said[at] = true
+				append(out, fmt.aprintf("%08x: %08x jumps through a pointer with esp at %+d from its entry (its own data on the stack): a switch cut short by the map (its size, or a case listed as a function)", at, a, e))
+			}
 		}
 		if op.k == .Ret || op.k == .Tail || op.k == .Fail {continue}
 		for s in f.succ[f.start[k]:f.start[k + 1]] {

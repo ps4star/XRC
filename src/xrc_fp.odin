@@ -99,6 +99,31 @@ x87_load_named :: proc() {
 	}
 }
 
+// a call through an IAT slot (call [slot]) to the C runtime DLL (msvcr*.dll): its x87 entry points by name, as
+// x87_load_named does for a linked-in CRT -- _CIsin & co. take st0 and return st0, _CIpow / _CIatan2 / _CIfmod take
+// st1 and st0, the _ftol family takes st0 -- and its functions returning a double (floor, sin ...: st0 out). Like the
+// linked-in helpers they leave the values below their arguments alone (MSVC keeps values live across them). LIGHTNING
+// RETURNS (LRFF13.exe) imports them from MSVCR100.dll.
+x87_import_effect :: proc(o: x86.Operand) -> (X87_Eff, bool) {
+	if o.kind != .MEMORY || o.mem.segment != 0 || x86.mem_has_base(o.mem) || x86.mem_has_index(o.mem) {return {}, false}
+	name, ok := exe.imp_slot[u32(o.mem.disp)]
+	if !ok {return {}, false}
+	i := strings.index_byte(name, '!')
+	if i < 0 || !strings.has_prefix(name, "msvcr") {return {}, false}
+	fn := name[i + 1:]
+	switch fn {
+	case "_CIpow", "_CIatan2", "_CIfmod":
+		return {2, 1, true, false, false}, true
+	case "_ftol", "_ftol2", "_ftol2_sse":
+		return {1, 0, true, false, false}, true
+	case "floor", "ceil", "sin", "cos", "tan", "sqrt", "atan", "atan2", "asin", "acos", "pow", "fmod", "exp", "log", "log10",
+	     "ldexp", "frexp", "modf", "fabs", "atof", "strtod", "_copysign", "_hypot":
+		return {0, 1, true, false, false}, true
+	}
+	if strings.has_prefix(fn, "_CI") {return {1, 1, true, false, false}, true}
+	return {}, false
+}
+
 // XRC_X87_DEBUG, looked up once
 x87_debug_v: int
 x87_debug :: proc() -> bool {
@@ -421,7 +446,13 @@ x87_flow :: proc(ins: []Rx_Ins, a, size: u32, entry: int, force: ^map[u32]int) -
 			continue
 		} else if m == .CALL || (m == .JMP && (it.inst.ops[0].kind != .RELATIVE || !(rx_rel_target(it, 0) in idx))) {
 			e := X87_Eff{}
-			if it.inst.ops[0].kind == .RELATIVE {e = x87_effect(rx_rel_target(it, 0))}
+			imp_crt := false
+			if it.inst.ops[0].kind == .RELATIVE {
+				e = x87_effect(rx_rel_target(it, 0))
+			} else if ie, iok := x87_import_effect(it.inst.ops[0]); iok {
+				e = ie
+				imp_crt = true
+			}
 			analyzed := e.known && !e.flex // the callee's x87 effect is its own analysis's (not a guess at the call)
 			if e.known && e.flex && m == .CALL {
 				if e.kin < 0 {e.kin = d}
@@ -455,7 +486,7 @@ x87_flow :: proc(ins: []Rx_Ins, a, size: u32, entry: int, force: ^map[u32]int) -
 				// values below the arguments kept across the call: a CRT helper (x87_deep) leaves them alone, and so does any
 				// function whose effect is analysed (its x87 values are its own; MSVC's whole-program optimisation keeps st0 live
 				// across calls to SSE functions that return a float: FF13-2)
-				deep := m == .CALL && it.inst.ops[0].kind == .RELATIVE && (rx_rel_target(it, 0) in x87_deep || analyzed) && d > e.kin
+				deep := m == .CALL && (imp_crt || (it.inst.ops[0].kind == .RELATIVE && (rx_rel_target(it, 0) in x87_deep || analyzed))) && d > e.kin
 				if d != e.kin && !deep {return bad(&fl, d > e.kin ? "x87 live across call" : "x87 args", it.addr)}
 				if e.kin > 2 {return bad(&fl, "x87 args", it.addr)}
 				nd = d - e.kin + e.kout
