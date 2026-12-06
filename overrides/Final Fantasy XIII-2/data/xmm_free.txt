@@ -1,0 +1,29 @@
+# xmm_free.txt (xrc XRC_XMASK, xrc_xmask.odin): fast overrides (xo_) that leave c->x as it was and run no guest code
+# that could see the caller's xmm registers -- a direct call to one from a function with xmm locals moves no xmm
+# register (mask 0). An override that runs its translation (a fallback for some inputs, the non-x86-64 builds' stubs
+# of ovr_ff13.c) must keep c->x around it (ovr_b1.c b1_orig_kx, ovr_ff13.c bs_orig_kx: 00a747a0, 00ca1380 & co) --
+# -DXRC_XMASK_CHECK flagged the plain orig(c) of 00a747a0 (11-29). XRC_NO_FAST / XRC_FAST_CHECK run translations
+# unguarded (debug modes): a mask check run (-DXRC_XMASK_CHECK) must not use XRC_FAST_CHECK. Add only after reading
+# the override, on every target. 2026-11-29.
+00437fe0  # Matrix44::Mul
+0052d240  # Matrix44::Transform
+0048cea0  # Matrix44::TransformPoint
+00a45f70  # Aabb::Extended
+00525f90  # Quat::Mul
+00a6b650  # Matrix44::Transposed
+00b99110  # Matrix44::Abs
+00cec490  # floor (x87)
+00cec810  # ceil (x87)
+004b6db0  # QuatToMatrix (ovr_b1.c)
+00a6ce30  # 2D sprite transform (ovr_b1.c)
+00aa4320  # matrix relative to a parent (ovr_b1.c)
+00a7e170  # object bounds box (ovr_b1.c)
+00a73140  # motion step (ovr_b1.c)
+00a6d110  # sphere vs boxes (ovr_b1.c)
+00c0e670  # Bone::UpdateWorld (ovr_ff13.c, never falls back)
+00a747a0  # EulerToMatrix (ovr_b1.c; fallbacks via b1_orig_kx)
+00ca1380  # quaternion unpack (ovr_ff13.c; non-x86-64: bs_orig_kx)
+00ca0fa0  # keyframe groups (reads c->x[1] lanes 1-3 only, unused)
+00adeb60  # curve rows
+00ca19c0  # packed rotation keys
+00cab200  # packed curve (result in st0)

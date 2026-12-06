@@ -122,6 +122,29 @@ void XRC_CC xo_0052d240(XCtx *c) {
 	xrc_stdcall_ret(c, 2);
 }
 
+/* 00437fe0: thiscall Matrix44 *Matrix44::Mul(Matrix44 *out, const Matrix44 *n) -- XIII-2's of FF13's 00456970: out
+ * row i = this->Transform(n row i) (0052d240), rows 3, 2, 1, 0 computed into temporaries (its stack frame) before any
+ * is written (out may be this or n; 00437f80 copies them); returns out (~11k calls a frame in the first battle) */
+static X128 m44_transform(const X128 *r, X128 v) {
+	X128 acc = ex_mulps(r[0], XV_SHUFPS(v, v, 0x00));
+	acc = ex_addps(acc, ex_mulps(r[1], XV_SHUFPS(v, v, 0x55)));
+	acc = ex_addps(acc, ex_mulps(r[2], XV_SHUFPS(v, v, 0xaa)));
+	return ex_addps(acc, ex_mulps(r[3], XV_SHUFPS(v, v, 0xff)));
+}
+void XRC_CC xo_00437fe0(XCtx *c) {
+	u32 t = c->ecx, out = M32(c->esp + 4), n = M32(c->esp + 8);
+	X128 r[4], v, o[4];
+	int md = mode(), k;
+	ORIGS(0x00437fe0u);
+	if (md == 2) { orig(c); return; }
+	XLD(r[0], t); XLD(r[1], t + 16); XLD(r[2], t + 32); XLD(r[3], t + 48);
+	for (k = 3; k >= 0; k--) { XLD(v, n + 16u * (u32)k); o[k] = m44_transform(r, v); }
+	if (md == 1) { orig(c); check("Matrix44::Mul", 0x00437fe0u, o, out, 64); return; }
+	for (k = 0; k < 4; k++) XST(out + 16u * (u32)k, o[k]);
+	c->eax = out;
+	xrc_stdcall_ret(c, 2);
+}
+
 /* 0048cea0: thiscall Vec4 *Matrix44::TransformPoint(Vec4 *out, const Vec4 *v) -- out = ((row1 * y + row0 * x) + row2 * z)
  * + row3 (w taken as 1), the operands in the original's order; returns out */
 void XRC_CC xo_0048cea0(XCtx *c) {
@@ -269,6 +292,25 @@ PX_FWD(00c30580, 0x188, 4, PX_CONSTS(vsb, 16, 1)) /* SetVertexShaderConstantB */
 PX_FWD(00c30450, 0x15c, 2, (dev.decl == PA(1))) /* SetVertexDeclaration */
 PX_FWD(00c30470, 0x164, 2, (dev.fvf == PA(1))) /* SetFVF */
 
+/* 00c304b0 / 00c30620: SetVertexShader / SetPixelShader(this, shader) (FF13's 00ec2870 / 00ec2990, which only
+ * forward): XIII-2's also mark the shader in its globals first -- [051932b0] |= 0x10 / 0x20, [051932b4] / [051932b8] =
+ * shader -- then [esp+4] = real, jmp real->vtbl[0x170 / 0x1ac] (eax = the method, ecx = the shader, edx = the
+ * vtable). The same shader the HLE device has: the globals still written, the call skipped (D3D_OK) */
+#define PX_SHADER(addr_, off_, bit_, slot_, field_)                                                              \
+	void XRC_CC xo_##addr_(XCtx *c) {                                                                     \
+		static XIc ic = {0xffffffffu, 0, 0};                                                              \
+		if (mode() == 2) { ORIG(0x##addr_##u); orig(c); return; }                                         \
+		u32 sp = c->esp, sh = M32(sp + 8), dv = M32(M32(sp + 4) + 8), vt = M32(dv), t = M32(vt + (off_)); \
+		M32(0x051932b0u) |= (bit_); M32(slot_) = sh;                                                      \
+		M32(sp + 4) = dv;                                                                                 \
+		c->eax = t; c->ecx = sh; c->edx = vt;                                                             \
+		{ int sk_ = px_hle(dv) && dev.field_ == sh; px_stat(((off_) % 64) / 4, sk_);                     \
+		if (sk_) { c->eax = 0; xrc_stdcall_ret(c, 2); return; } }                                       \
+		px_call(c, t, &ic, M32(sp));                                                                      \
+	}
+PX_SHADER(00c304b0, 0x170, 0x10u, 0x051932b4u, vs) /* SetVertexShader */
+PX_SHADER(00c30620, 0x1ac, 0x20u, 0x051932b8u, ps) /* SetPixelShader */
+
 /* 00c300b0: SetRenderState(this, state, value): state 0xae (D3DRS_SCISSORTESTENABLE) also noted at 0x51732a5;
  * push esi; real->vtbl[0xe4](real, state, value); pop esi; ret 0xc */
 void XRC_CC xo_00c300b0(XCtx *c) {
@@ -396,9 +438,54 @@ void XRC_CC xo_00c1d710(XCtx *c) {
 	xrc_cdecl_ret(c);
 }
 
+/* the fast overrides ported from FF13 (ovr_ff13.c) */
+void XRC_CC xo_00ca1380(XCtx *c);
+void XRC_CC xo_00ca0fa0(XCtx *c);
+void XRC_CC xo_00adeb60(XCtx *c);
+void XRC_CC xo_00ca19c0(XCtx *c);
+void XRC_CC xo_00b631d0(XCtx *c);
+void XRC_CC xo_00ba8330(XCtx *c);
+void XRC_CC xo_00b8c380(XCtx *c);
+void XRC_CC xo_00cab200(XCtx *c);
+void XRC_CC xo_00cf9b42(XCtx *c);
+void XRC_CC xo_00a6b650(XCtx *c);
+void XRC_CC xo_00cec490(XCtx *c);
+void XRC_CC xo_00cec810(XCtx *c);
+void XRC_CC xo_00cebf70(XCtx *c);
+void XRC_CC xo_00b99110(XCtx *c);
+void XRC_CC xo_00c1aa60(XCtx *c);
+void XRC_CC xo_00c1aa80(XCtx *c);
+void XRC_CC xo_00c1aa40(XCtx *c);
+void XRC_CC xo_00c1b380(XCtx *c);
+void XRC_CC xo_00c1b440(XCtx *c);
+void XRC_CC xo_00c1b8b0(XCtx *c);
+void XRC_CC xo_00c1b850(XCtx *c);
+void XRC_CC xo_00c0e1a0(XCtx *c);
+void XRC_CC xo_00c0f6e0(XCtx *c);
+void XRC_CC xo_00ca3430(XCtx *c);
+/* battle batch 1, XIII-2's own (ovr_b1.c) */
+void XRC_CC xo_004b6db0(XCtx *c);
+void XRC_CC xo_00c0e670(XCtx *c);
+void XRC_CC xo_00a6ce30(XCtx *c);
+void XRC_CC xo_00aa4320(XCtx *c);
+void XRC_CC xo_00a7e170(XCtx *c);
+void XRC_CC xo_00a73140(XCtx *c);
+void XRC_CC xo_00a7de50(XCtx *c);
+void XRC_CC xo_00438630(XCtx *c);
+void XRC_CC xo_00a6d110(XCtx *c);
+void XRC_CC xo_00a747a0(XCtx *c);
+void XRC_CC xo_00c61c20(XCtx *c);
+void XRC_CC xo_00c615b0(XCtx *c);
+/* field batch 1 (ovr_b1.c) */
+void XRC_CC xo_00438320(XCtx *c);
+void XRC_CC xo_00b61bd0(XCtx *c);
+void XRC_CC xo_00487240(XCtx *c);
+
 const XrcManual xrc_manual_simd[] = {
 	{0x00525f90u, xo_00525f90, "Quat::Mul (fast)"},
 	{0x00c30500u, xo_00c30500, "D3D proxy SetVertexShaderConstantF (fast)"},
+	{0x00c304b0u, xo_00c304b0, "D3D proxy SetVertexShader (fast, from FF13)"},
+	{0x00c30620u, xo_00c30620, "D3D proxy SetPixelShader (fast, from FF13)"},
 	{0x00c301f0u, xo_00c301f0, "D3D proxy SetSamplerState (fast)"},
 	{0x00c305c0u, xo_00c305c0, "D3D proxy SetStreamSourceFreq (fast)"},
 	{0x00c30670u, xo_00c30670, "D3D proxy SetPixelShaderConstantF (fast)"},
@@ -411,5 +498,43 @@ const XrcManual xrc_manual_simd[] = {
 	{0x00a45f70u, xo_00a45f70, "Aabb::Extended (fast)"},
 	{0x0048cea0u, xo_0048cea0, "Matrix44::TransformPoint (fast)"},
 	{0x0052d240u, xo_0052d240, "Matrix44::Transform (fast)"},
+	{0x00437fe0u, xo_00437fe0, "Matrix44::Mul (fast)"},
+	{0x00ca1380u, xo_00ca1380, "quaternion: unpack from 64 bits (fast, FF13 battle 2)"},
+	{0x00ca0fa0u, xo_00ca0fa0, "keyframe groups: the keys around a time (fast, FF13 battle 2)"},
+	{0x00adeb60u, xo_00adeb60, "curve: polynomial rows at x (fast, FF13 battle 2)"},
+	{0x00ca19c0u, xo_00ca19c0, "packed rotation keys: decode two (fast, FF13 battle 2)"},
+	{0x00b631d0u, xo_00b631d0, "triangle rows, winding by sign (fast, FF13 battle 2)"},
+	{0x00ba8330u, xo_00ba8330, "distance constraints (ring) (fast, FF13 battle 2)"},
+	{0x00b8c380u, xo_00b8c380, "wave phases and per-object offsets (fast, FF13 battle 2)"},
+	{0x00cab200u, xo_00cab200, "packed curve: value at t (fast, FF13 battle 3)"},
+	{0x00cf9b42u, xo_00cf9b42, "__VEC_memzero, the CRT memset zero fill (fast, FF13)"},
+	{0x00a6b650u, xo_00a6b650, "Matrix44::Transposed (fast, FF13)"},
+	{0x00cec490u, xo_00cec490, "floor (fast, FF13)"},
+	{0x00cec810u, xo_00cec810, "ceil (fast, FF13)"},
+	{0x00cebf70u, xo_00cebf70, "__libm_sse2_atan2 (fast, FF13)"},
+	{0x00b99110u, xo_00b99110, "Matrix44::Abs (fast, FF13)"},
+	{0x00c1aa60u, xo_00c1aa60, "Render SetVertexShaderConstantF(reg, data, n) (fast, FF13)"},
+	{0x00c1aa80u, xo_00c1aa80, "Render SetVertexShaderConstantF(reg, data, 4) (fast, FF13)"},
+	{0x00c1aa40u, xo_00c1aa40, "Render SetVertexShaderConstantF(reg, data, 1) (fast, FF13)"},
+	{0x00c1b380u, xo_00c1b380, "Render sampler address modes (fast, FF13)"},
+	{0x00c1b440u, xo_00c1b440, "Render sampler filters + LOD bias (fast, FF13)"},
+	{0x00c1b8b0u, xo_00c1b8b0, "Render render states (3 from tables) (fast, FF13)"},
+	{0x00c1b850u, xo_00c1b850, "Render render states (table, 0x39, 0x3a) (fast, FF13)"},
+	{0x00c0e1a0u, xo_00c0e1a0, "bone matrix moves (00c142d0 loop) (fast, FF13)"},
+	{0x00c0f6e0u, xo_00c0f6e0, "skeleton bone update loop (fast, FF13)"},
+	{0x00ca3430u, xo_00ca3430, "animation channels: sample at t (fast, FF13 battle 3)"},
+	{0x004b6db0u, xo_004b6db0, "QuatToMatrix (fast, battle batch 1)"},
+	{0x00c0e670u, xo_00c0e670, "Bone::UpdateWorld (fast, battle batch 1)"},
+	{0x00a6ce30u, xo_00a6ce30, "2D sprite transform (fast, battle batch 1)"},
+	{0x00aa4320u, xo_00aa4320, "matrix relative to a parent (fast, battle batch 1)"},
+	{0x00a7e170u, xo_00a7e170, "object bounds box (fast, battle batch 1)"},
+	{0x00a73140u, xo_00a73140, "motion step (fast, battle batch 1)"},
+	{0x00a7de50u, xo_00a7de50, "particle step (fast, battle batch 1)"},
+	{0x00a6d110u, xo_00a6d110, "sphere vs boxes (fast, battle batch 1)"},
+	{0x00a747a0u, xo_00a747a0, "EulerToMatrix (fast, battle batch 1)"},
+	{0x00c615b0u, xo_00c615b0, "for each id: this->vtbl[2] (fast, battle batch 2)"},
+	{0x00438320u, xo_00438320, "Matrix44 mul, rows of the argument (fast, field batch 1)"},
+	{0x00b61bd0u, xo_00b61bd0, "3-row transform + translation (fast, field batch 1)"},
+	{0x00487240u, xo_00487240, "float4 to packed bytes, x87 truncation (fast, field batch 1)"},
 };
 const unsigned xrc_manual_simd_n = sizeof xrc_manual_simd / sizeof xrc_manual_simd[0];

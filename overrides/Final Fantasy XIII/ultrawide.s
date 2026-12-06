@@ -215,7 +215,7 @@ c_a0548d:
 	jmp 0x00a05494
 
 # the minimap's x: 640 + ([edx+0x1f20] - 640) x (16/9) / aspect (the mod's: where it is at 16:9), + UW_MMX (2026-11-30: as far
-# from the screen's right edge as at 16:9; 0 with XRC_UW_HUD=0)
+# from the screen's right edge as at 16:9; 0 with the HUD Layout Normal, the default: XRC_UW_HUD unset or 0)
 c_a054ef:
 	cmp dword ptr [UW_FLAG], 1
 	je 1f

@@ -2006,7 +2006,6 @@ address,name,size,thunk,size_source
 0047d990,FUN_0047d990,55,0,ghidra
 0047d9d0,FUN_0047d9d0,72,0,ghidra
 0047da20,FUN_0047da20,12,0,ghidra
-0047da2c,FUN_0047da2c,120,0,ghidra
 0047dab0,FUN_0047dab0,39,0,ghidra
 0047dae0,FUN_0047dae0,29,0,ghidra
 0047db00,FUN_0047db00,67,0,ghidra
@@ -8622,7 +8621,6 @@ address,name,size,thunk,size_source
 00667670,FUN_00667670,1144,0,ghidra
 00667af0,FUN_00667af0,65,0,ghidra
 00667b40,FUN_00667b40,581,0,ghidra
-00667d85,FUN_00667d85,80,0,ghidra
 00667de0,FUN_00667de0,301,0,ghidra
 00667f30,FUN_00667f30,1741,0,ghidra
 00668600,FUN_00668600,171,0,ghidra
@@ -17630,9 +17628,7 @@ address,name,size,thunk,size_source
 0090a610,FUN_0090a610,181,0,ghidra
 0090a6d0,FUN_0090a6d0,197,0,ghidra
 0090a7a0,FUN_0090a7a0,14,0,ghidra
-0090a7ae,FUN_0090a7ae,170,0,ghidra
 0090a860,FUN_0090a860,14,0,ghidra
-0090a86e,FUN_0090a86e,187,0,ghidra
 0090a930,FUN_0090a930,203,0,ghidra
 0090aa00,FUN_0090aa00,210,0,ghidra
 0090aae0,FUN_0090aae0,294,0,ghidra
@@ -25690,7 +25686,6 @@ address,name,size,thunk,size_source
 00ad47a0,FUN_00ad47a0,277,0,ghidra
 00ad48c0,FUN_00ad48c0,83,0,ghidra
 00ad49c0,FUN_00ad49c0,12,0,ghidra
-00ad49cc,FUN_00ad49cc,116,0,ghidra
 00ad4a40,FUN_00ad4a40,140,0,ghidra
 00ad4b50,FUN_00ad4b50,492,0,ghidra
 00ad4d40,FUN_00ad4d40,121,0,ghidra
@@ -29350,7 +29345,6 @@ address,name,size,thunk,size_source
 00bc8450,FUN_00bc8450,20,0,ghidra
 00bc8470,FUN_00bc8470,172,0,ghidra
 00bc8520,FUN_00bc8520,10,0,ghidra
-00bc852a,FUN_00bc852a,129,0,ghidra
 00bc85b0,FUN_00bc85b0,77,0,ghidra
 00bc8600,FUN_00bc8600,912,0,ghidra
 00bc8990,FUN_00bc8990,31,0,ghidra

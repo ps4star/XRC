@@ -40,6 +40,9 @@ ST1(m_acos, acos(x))
 ST1(m_asin, asin(x))
 ST2(m_pow, pow(x, y))
 ST2(m_fmod, fmod(x, y))
+/* __libm_sse2_sin / cos: xmm0 -> xmm0 (as FF13's ovr_crt_math.c) */
+static void XRC_CC m_sse2_sin(XCtx *c) { c->x[0].d[0] = sin(c->x[0].d[0]); xrc_cdecl_ret(c); }
+static void XRC_CC m_sse2_cos(XCtx *c) { c->x[0].d[0] = cos(c->x[0].d[0]); xrc_cdecl_ret(c); }
 
 static void XRC_CC m_ftol2(XCtx *c) {
 	u64 v = xrc_i64(xrc_rint(FA0, 3));
@@ -55,6 +58,8 @@ static void XRC_CC m_ftol2_sse(XCtx *c) {
 static void XRC_CC m_raise_fpexc(XCtx *c) { xrc_cdecl_ret(c); }
 
 const XrcManual xrc_manual_crt_math[] = {
+	{0x00ceaf76u, m_sse2_sin, "__libm_sse2_sin"},
+	{0x00ceb12eu, m_sse2_cos, "__libm_sse2_cos"},
 	{0x00ceb6b0u, m_acos, "acos"},
 	{0x00ceb6f0u, m_CIacos, "__CIacos"},
 	{0x00ceb73fu, m_acos, "acos (x87 entry)"},
@@ -181,10 +186,152 @@ static void pacer_release(XCtx *c, u32 s) {
 	__atomic_store_n((u32 *)(xrc_mem + s + 0x2c), 0u, __ATOMIC_RELEASE);
 	__atomic_store_n((u32 *)(xrc_mem + s + 0x34), 1u, __ATOMIC_RELEASE);
 	arg = M32(s + 0x30);
+	{ extern u32 xrc_limit_handle; xrc_limit_handle = arg; } /* (hle_kernel32_io.c: the main thread's wait on it is the limiter's) */
 	xrc_call_guest(c, set_event, 1, &arg);
 	memcpy(&a, xrc_mem + s, 4); memcpy(&b, xrc_mem + s + 4, 4);
 	M32(s + 0x3c) = b != 0.0f ? (u32)(int)(a / b + 9.9999997e-5f) : 1u;
 	M32(s + 0x40) = 0;
+}
+/* The launcher's FPS (2026-11-30). XRC_FPS=N (61..360) or XRC_FPS=vsync / max (the display's refresh rate when it is
+ * over 61 Hz, else 60) in a 60 build: frames released at N a second, and the logic's step 1/N s (m_frame_step; the
+ * engine's clocks are variable-step: its systems read the step, as FF13's). Unset or 60 or less: the build's limit.
+ * The game's own target ([pacer + 4], set by each game state through c02610: 59.94 in the field and in battle, but
+ * 29.97 at the start and in some screens -- the bestiary, the scan's datalog) no longer slows the frames to it: every
+ * screen at the launcher's rate (the logic still steps by real time there). XRC_GAME_RATE=1: as the game asks. */
+static int fps_mode = -1; /* XRC_FPS: 0 the build's limit, -2 the display's rate, else N */
+static int keep_game_rate = -1;
+static int alba_rate(void) {
+	extern int xrc_display_hz;
+	if (fps_mode == -1) {
+		const char *e = xrc_getenv("XRC_FPS");
+		int n = e ? atoi(e) : 0;
+		fps_mode = 0;
+		if (e && (!strcmp(e, "vsync") || !strcmp(e, "max"))) fps_mode = -2;
+		else if (n > 61) fps_mode = n > 360 ? 360 : n;
+		static int said = -3;
+		if (fps_mode && frame_limit == 60 && fps_mode != said) xrc_log("xrc: frame rate: over 60 -- %s (the logic steps 1/rate s a frame)\n", fps_mode == -2 ? "the display's refresh rate" : e);
+		said = fps_mode;
+	}
+	if (!fps_mode || frame_limit != 60) return frame_limit;
+	if (fps_mode == -2) return xrc_display_hz > 61 ? (xrc_display_hz > 360 ? 360 : xrc_display_hz) : 60;
+	return fps_mode;
+}
+/* the game's target rate, as it asks it ([pacer + 4]): kept only with XRC_GAME_RATE=1 (logged when it changes) */
+static int game_rate_kept(float fps) {
+	static float said = -1.0f;
+	if (keep_game_rate < 0) { const char *e = xrc_getenv("XRC_GAME_RATE"); keep_game_rate = e && atoi(e) > 0; }
+	if (fps != said) {
+		said = fps;
+		xrc_log("xrc: frame rate: the game asks %.2f fps here -- %s %d\n", fps, keep_game_rate ? "kept (XRC_GAME_RATE=1), not" : "the launcher's rate instead:", alba_rate());
+	}
+	return keep_game_rate;
+}
+/* Vsync pacing (2026-12-02, as FF13's ovr_game.c vsync_pace): when the display alone paces the frames -- the swap chain
+ * presents with FIFO (each frame waits for its vertical blank) and keeps one frame queued at most (present wait, or 3
+ * images at most: vk_d3d9.c xrc_vk_vsync), into a window shown, at a refresh rate within 1 Hz of the frame rate
+ * (alba_rate: the launcher's FPS; Uncapped (VSync) = the display's) -- the pacer holds nothing: a frame waiting is
+ * released at once and the present's vsync sets the pace. The game's clock goes by the vertical blanks then: each
+ * frame's step whole refreshes of 1 / the display's rate (m_frame_step). Frames that present nothing (loading) still
+ * get the limiter's period, and frames coming faster than the rate x 1.1 for 5 s (a driver's "vertical sync: off")
+ * hand the pacing back to the limiter until a new swap chain or the window shown again. Otherwise (no FIFO, a 30 limit,
+ * the display at another rate, XRC_GAME_RATE=1 with the game asking less, XRC_VSYNC_PACE=0) the limiter as before. */
+static int vs_on;  /* vsync pacing now (vsync_paces decides it at each release check) */
+static int vs_hz;  /* the display's rate it paces at (the clock's refresh period: m_frame_step) */
+static int vs_off; /* vsync found not pacing (vsync_check): until a new swap chain or the window shown again */
+static int vsync_paces(unsigned long long period, int rate) {
+	extern unsigned xrc_swap_gen, xrc_swap_shown;
+	extern int xrc_vk_vsync, xrc_display_hz;
+	static int env = -1, why_was = -1;
+	static unsigned seen_gen = ~0u, seen_shown = ~0u;
+	int why = 0;
+	if (env < 0) { const char *e = xrc_getenv("XRC_VSYNC_PACE"); env = !(e && e[0] == '0'); }
+	if (seen_gen != xrc_swap_gen || seen_shown != xrc_swap_shown) { seen_gen = xrc_swap_gen; seen_shown = xrc_swap_shown; vs_off = 0; }
+	if (!env) why = 1;
+	else if (rate < 58) why = 2;
+	else if (!xrc_vk_vsync) why = 3;
+	else if (xrc_display_hz < rate - 1 || xrc_display_hz > rate + 1) why = 4;
+	else if (period > 10000000ull / (unsigned long long)(rate - 2)) why = 5;
+	else if (vs_off) why = 6;
+	if (why != why_was) {
+		why_was = why;
+		if (!why) { extern int xrc_vk_present_wait; xrc_log("xrc: frame limiter: not holding frames -- the display's vsync paces them, the game's clock by its refreshes (FIFO, %s, %d Hz)\n", xrc_vk_present_wait ? "present wait" : "3 swap chain images", xrc_display_hz); }
+		else xrc_log("xrc: frame limiter: on (%s)\n", why == 1 ? "XRC_VSYNC_PACE=0" : why == 2 ? "a 30 fps limit" :
+		             why == 3 ? "no FIFO present with one frame queued at most, or the window not shown" : why == 4 ? "the display not at the frame rate" :
+		             why == 5 ? "the game's own rate kept, under the frame rate" : "vsync not pacing the frames");
+	}
+	vs_on = !why;
+	vs_hz = xrc_display_hz;
+	return vs_on;
+}
+/* at each release while vsync pacing: frames presented faster than the rate x 1.1 over 5 s -- vsync is not pacing them */
+static void vsync_check(unsigned long long now, int rate) {
+	static unsigned long long win_at, win_n;
+	if (!win_at) { win_at = now; win_n = 0; return; }
+	win_n++;
+	if (now - win_at >= 50000000ull) {
+		double fps = (double)win_n * 1e7 / (double)(now - win_at);
+		win_at = 0;
+		if (fps > (double)rate * 1.1) {
+			xrc_log("xrc: frame limiter: %.0f fps with vsync -- it is not pacing the frames (a driver setting?): the limiter\n", fps);
+			vs_off = 1;
+		}
+	}
+}
+/* The display's grid (2026-12-05, AlbaRecomp #10; Windows: vblank.c xrc_vblank_grid, DWM's exact refresh): when a frame
+ * every k refreshes (k 1..4) is the frame rate within 3%, each frame is released at a vertical blank of it -- the first
+ * one at least k - 1/2 refreshes after the last release (the 1 ms tick: within a millisecond of it) -- and the logic
+ * steps k refreshes a frame (m_frame_step: grid_per). One frame a refresh on the display's own clock, whatever the
+ * driver blocks on: NVIDIA's acquire does not wait, so the release-at-once vsync pacing ran ahead until a fence of two
+ * frames back held it, in bursts (33, 8, 8 ms frames at an average 60 fps: #10's v12 log), and its present wait came
+ * back a refresh late now and then (v11's regular spikes); the display's 59.94 Hz was SDL's 59, the logic 1.6% fast.
+ * Off: XRC_VBLANK_GRID=0 (or XRC_VSYNC_PACE=0), XRC_BENCH runs, the window on another display than DWM's clock (its
+ * rate not SDL's), no fit (60 fps at 144 Hz) -- then vsync_paces / the limiter as before. */
+int xrc_vblank_grid(unsigned long long now, unsigned long long *vb, double *period); /* (vblank.c) */
+int xrc_bench_on(void);
+static double grid_per; /* (the logic's step on the grid: k refreshes, 100 ns; 0: not on it) */
+static int grid_fit(unsigned long long now, double fps, unsigned long long *vb, double *per) {
+	extern int xrc_display_hz;
+	static int env = -1, said = -1;
+	double hz;
+	int k = 0;
+	if (env < 0) { const char *e = xrc_getenv("XRC_VSYNC_PACE"); env = !(e && e[0] == '0'); }
+	if (env && !xrc_bench_on() && fps >= 20.0 && xrc_vblank_grid(now, vb, per)) {
+		hz = 1e7 / *per;
+		k = (int)floor(hz / fps + 0.5);
+		if (xrc_display_hz > 0 && fabs(hz - (double)xrc_display_hz) > 1.5) k = 0; /* (the window on another display) */
+		if (k < 1 || k > 4 || fabs(hz / k - fps) > 0.03 * fps) k = 0;
+	}
+	if (k != said) {
+		said = k;
+		if (k) xrc_log("xrc: frame limiter: on the display's vertical blanks (%.3f Hz, DWM): a frame every %d\n", 1e7 / *per, k);
+		else xrc_log("xrc: frame limiter: not on the display's vertical blanks\n");
+	}
+	return k;
+}
+/* (tools: XRC_PACE_STATS=1 -- every 600 releases, their intervals against the frame period: how many came within a
+ * quarter of 1, 2, 3+ periods or under 3/4 of one (bursts), and the mean distance from a whole number of periods) */
+static void pace_stat(unsigned long long now, double fp) {
+#ifndef XRC_NO_TOOLS
+	static int on = -1;
+	static unsigned long long last;
+	static unsigned n, h[4];
+	static double dev;
+	if (on < 0) on = xrc_tool_env("XRC_PACE_STATS") != 0;
+	if (!on || fp <= 0) return;
+	if (last && now > last) {
+		double r = (double)(now - last) / fp, w = floor(r + 0.5);
+		h[r < 0.75 ? 0 : r < 1.25 ? 1 : r < 2.25 ? 2 : 3]++;
+		dev += fabs(r - w) * fp / 1e4;
+		if (++n == 600) {
+			xrc_log("xrc: pace: 600 releases (period %.3f ms): %u short, %u at 1, %u at 2, %u at 3+; %.3f ms off a whole period on average\n",
+			        fp / 1e4, h[0], h[1], h[2], h[3], dev / n);
+			n = 0; h[0] = h[1] = h[2] = h[3] = 0; dev = 0;
+		}
+	}
+	last = now;
+#else
+	(void)now; (void)fp;
+#endif
 }
 /* the release when due (the game's guest code runs under the GIL: the tick thread and the main thread one at a time) */
 static void pacer_try(XCtx *c, u32 s) {
@@ -195,16 +342,63 @@ static void pacer_try(XCtx *c, u32 s) {
 		unlock_at = e ? xrc_now_us() + (unsigned long long)(atof(e) * 1e6) + 2 : 0;
 	}
 	if (M32(s + 0x40) == 0xffffffffu) {
-		unsigned long long period = 10000000ull / (unsigned)frame_limit, now = xrc_qpc(), due;
+		int rate = alba_rate();
+		unsigned long long period = 10000000ull / (unsigned)rate, now = xrc_qpc(), due;
 		float fps;
 		memcpy(&fps, xrc_mem + s + 4, 4);
-		if (fps >= 1.0f && fps <= 1000.0f && (unsigned long long)(1e7 / fps) > period) period = (unsigned long long)(1e7 / fps);
+		if (fps >= 1.0f && fps <= 1000.0f && (unsigned long long)(1e7 / fps) > period && game_rate_kept(fps)) period = (unsigned long long)(1e7 / fps);
 		/* XRC_UNLOCKED=secs (tools builds; XRC_BENCH sets it): from secs on, no frame limit at all -- a benchmark of what a
 		 * frame costs (as FF13's ovr_game.c) */
 		if (unlock_at && xrc_now_us() >= unlock_at) period = 0;
+		/* As WhiteRecomp (v0.0.18, ovr_game.c vsync_pace): when the display's vsync paces the frames (FIFO, present wait
+		 * or 3 images, the window shown, the display at the rate) the limiter holds nothing -- a frame waiting is released
+		 * at once and the present sets the pace (2026-12-05: the grid below had been taking precedence, and with the
+		 * render thread there was no present wait at all: NVIDIA's frames came in bursts, #10). The grid's exact period,
+		 * when Windows has it, still sets the game's clock then (m_frame_step: 59.94 Hz is not 59). The grid paces only
+		 * when vsync does not */
+		{
+			unsigned long long vb = 0;
+			double per = 0;
+			int k = period ? grid_fit(now, 1e7 / (double)period, &vb, &per) : 0;
+			grid_per = k ? per * k : 0;
+			if (period && vsync_paces(period, rate)) { /* (vsync pacing: released at once -- unless nothing was presented since the last release) */
+				static unsigned seen_pf;
+				extern unsigned xrc_vk_vsync_frames;
+				int presented = xrc_vk_vsync_frames != seen_pf;
+				if (!presented && last_rel && now + 10000ull < last_rel + period) return;
+				if (presented) { seen_pf = xrc_vk_vsync_frames; vsync_check(now, rate); }
+				last_rel = now;
+				pace_stat(now, (double)period);
+				pacer_release(c, s);
+				return;
+			}
+			if (k) {
+				/* behind: a frame of the last 8 came later than its refresh (the game's own work over k periods -- CPU
+				 * bound): no snapping to the next vertical blank then, a frame is released as soon as the game waits
+				 * (half a period apart at least), as vsync pacing would: snapping a late frame's successor to the next
+				 * blank holds the main thread for nothing (2026-12-05 A/B, a CPU-bound field: -2 fps). On time, the
+				 * snapping keeps the frames on the display's refreshes */
+				static int behind;
+				unsigned long long due = now;
+				vs_on = 0;
+				if (last_rel && now >= last_rel) {
+					double from = (double)last_rel + ((double)k - 0.5) * per;
+					due = behind ? (unsigned long long)from : (unsigned long long)((double)vb + ceil((from - (double)vb) / per) * per);
+				}
+				if (now + 5000ull >= due) { /* (half a millisecond early at most: the 1 ms tick) */
+					if (last_rel && now >= last_rel && (double)(now - last_rel) > (double)k * per + (per > 150000.0 ? 0.1 * per : 15000.0)) behind = 8; /* (1.5 ms over at least: the 1 ms tick's lateness is not behind) */
+					else if (behind) behind--;
+					last_rel = now;
+					pace_stat(now, grid_per);
+					pacer_release(c, s);
+				}
+				return;
+			}
+		}
 		due = last_rel + period;
 		if (!last_rel || now + 10000ull >= due) { /* (within the 1 ms tick) */
 			last_rel = !last_rel || now > due + 10000ull ? now : due;
+			pace_stat(now, (double)period);
 			pacer_release(c, s);
 		}
 	}
@@ -212,14 +406,19 @@ static void pacer_try(XCtx *c, u32 s) {
 static void XRC_CC m_pacer_tick(XCtx *c) {
 	static XFn orig;
 	u32 s = c->ecx;
+	{ /* (the in-game menu, xrc_menu.c, changed XRC_FPS: both read again) */
+		static unsigned g;
+		if (XRC_ENV_CHANGED(g) && frame_limit >= 0) { frame_limit = -1; fps_mode = -1; }
+	}
 	if (frame_limit < 0) {
-		const char *e = getenv("XRC_FRAME_LIMIT");
+		const char *e = xrc_getenv("XRC_FRAME_LIMIT"), *f = xrc_getenv("XRC_FPS");
 #ifdef XRC_FRAME_LIMIT
 		frame_limit = XRC_FRAME_LIMIT;
 #else
 		frame_limit = 0;
 #endif
 		if (e) frame_limit = atoi(e);
+		if (f && *f && frame_limit) frame_limit = atoi(f) == 30 ? 30 : 60; /* (XRC_FPS, when there, over XRC_FRAME_LIMIT: 30, else the 60 limit -- over 60 is alba_rate's) */
 		if (frame_limit < 0 || frame_limit > 1000) frame_limit = 0;
 		fprintf(stderr, frame_limit ? "xrc: frame limiter: up to %d fps, not snapped to the game's 1/60 s ticks\n" : "xrc: frame limiter: the game's own (%d)\n", frame_limit);
 	}
@@ -231,6 +430,40 @@ static void XRC_CC m_pacer_tick(XCtx *c) {
 	pacer_try(c, s);
 	xrc_cdecl_ret(c);
 }
+int alba_boost_frame(void); /* (ovr_alba_boost.c: the game speed, hundredths) */
+/* The launcher's / the F1 menu's Music, Sound Effects and Voices volumes (2026-12-01; hle_xaudio2.c xrc_cat_volume). XIII-2
+ * has no category submixes as FF13 has (its XAudio2 graph: one 6ch mix and two effect stages); its sound engine keeps
+ * each category's volume as the product of 9 layers instead: the manager [051512a8] (made by 00918020; +0x58: 8
+ * categories x 9 floats), set by 00918100(layer, category, volume 0..1, fade s) -- the debug shell's "snd busvol" --,
+ * which puts the product into the driver (vtable 0226984c slot 1, 0092de60: the bus's volume). Categories as FF13's:
+ * 1 MUSIC, 2 SE, 3 VOICE, 4 SYSTEM, 5 ENV, 6 FOOT_STEP, 7 MENU (0 MASTER: all). The game's own calls use layers 0-4, 6-8;
+ * layer 5 is ours: set once the manager exists, and again whenever an option changed (XRC_ENV_CHANGED). Main thread,
+ * once a frame (m_frame_step); 00917c80 takes the manager's lock itself. */
+float xrc_cat_volume(int which); /* (hle_xaudio2.c: 0 music, 1 sound effects, 2 voices; amplitude) */
+static void alba_bus_volumes(XCtx *c) {
+	static unsigned g;
+	static int done;
+	int ch = XRC_ENV_CHANGED(g), cat;
+	if (!M32(0x051512a8u) || (done && !ch)) return;
+	done = 1;
+	for (cat = 1; cat <= 7; cat++) {
+		float v = xrc_cat_volume(cat == 1 ? 0 : cat == 3 ? 2 : 1), z = 0.0f;
+		u32 a[4];
+		a[0] = 5; a[1] = (u32)cat; memcpy(&a[2], &v, 4); memcpy(&a[3], &z, 4);
+		{ u32 ecx = c->ecx, edx = c->edx, eax = c->eax; xrc_call_guest(c, 0x00918100u, 4, a); c->ecx = ecx; c->edx = edx; c->eax = eax; }
+	}
+}
+/* the logic's step x the Boosters' game speed (hundredths, 1x..8x by 0.25x): the remainder carried to the next frame */
+static u32 spd_step(u32 v, u32 speed) {
+	static long long carry;
+	long long t;
+	u32 r;
+	if (speed == 100) { carry = 0; return v; }
+	t = (long long)v * speed + carry;
+	r = (u32)(t / 100);
+	carry = t - (long long)r * 100;
+	return r;
+}
 /* c02660 (thiscall, the pacer; arg: u32 *out): the frame's step for the game's logic, in 1/300000 s -- the last two ring
  * stamps' difference (us; <= 0 or >= 1 s: the target's period) rounded to whole ticks of 300000 / [this] (5005: 1/59.94
  * s). With the game's pacer every frame is whole ticks anyway. With XRC_FRAME_LIMIT a frame of 20 ms stepped 1 tick
@@ -239,13 +472,16 @@ static void XRC_CC m_pacer_tick(XCtx *c) {
 static void XRC_CC m_frame_step(XCtx *c) {
 	static XFn orig;
 	static long long carry;
-	static u32 seen_i = ~0u, seen_out;
+	static u32 seen_i = ~0u, seen_out, seen_scaled;
 	u32 s = c->ecx, out = M32(c->esp + 4), i, i1, i2;
 	long long dt, units, tick, total, n;
 	float rate, tr;
+	u32 speed = (u32)alba_boost_frame(); /* (the Boosters, once a frame: their keys; F1 the logic's speed -- ovr_alba_boost.c) */
+	alba_bus_volumes(c);
 	if (frame_limit <= 0) {
 		if (!orig) orig = xrc_translation_of(0x00c02660u);
 		orig(c);
+		M32(out) = spd_step(M32(out), speed);
 		return;
 	}
 	while (__atomic_exchange_n((u32 *)(xrc_mem + s + 0x2c), 1u, __ATOMIC_ACQ_REL)) {}
@@ -253,11 +489,14 @@ static void XRC_CC m_frame_step(XCtx *c) {
 	i1 = (i - 1) & 3; i2 = (i - 2) & 3;
 	dt = (long long)(int)(M32(s + 8 + i1 * 8) - M32(s + 8 + i2 * 8));
 	__atomic_store_n((u32 *)(xrc_mem + s + 0x2c), 0u, __ATOMIC_RELEASE);
-	if (i == seen_i) { M32(out) = seen_out; c->eax = out; xrc_stdcall_ret(c, 1); return; }
+	if (i == seen_i) { M32(out) = seen_scaled; c->eax = out; xrc_stdcall_ret(c, 1); return; }
 	memcpy(&tr, xrc_mem + s + 4, 4); memcpy(&rate, xrc_mem + s, 4);
 	if (dt <= 0 || dt >= 1000000) dt = tr != 0.0f ? (long long)(1e6f / tr) : 16683;
 	tick = rate != 0.0f ? (long long)(300000.0f / rate) : 5005;
 	if (tick <= 0) tick = 5005;
+	{ int r = alba_rate(); if (r > 61) tick = (300000 + r / 2) / r; } /* (over 60: whole ticks of 1/rate s -- 2500 at 120) */
+	if (vs_on && vs_hz >= 30) tick = (300000 + vs_hz / 2) / vs_hz; /* (vsync pacing: the clock in whole refreshes of the display -- 5000 at 60 Hz) */
+	if (grid_per > 0) tick = (long long)(grid_per * 0.03 + 0.5); /* (on the display's grid: k of its exact refreshes -- 5005 at 59.94 Hz) */
 	units = dt * 300000 / 1000000;
 	total = units + carry;
 	n = (total + tick / 2) / tick;
@@ -271,7 +510,7 @@ static void XRC_CC m_frame_step(XCtx *c) {
 		if (lg < 0) lg = getenv("XRC_STEP_LOG") != 0;
 		if (lg) { su += n * tick; sd += dt; s0 += (units + tick / 2) / tick * tick; if (++sn == 600) { fprintf(stderr, "xrc: frame step: logic %.2f s in %.2f s real (%.1f%%; the game's rounding alone %.1f%%)\n", (double)su / 300000.0, (double)sd / 1e6, 100.0 * (double)su / 300000.0 / ((double)sd / 1e6), 100.0 * (double)s0 / 300000.0 / ((double)sd / 1e6)); su = sd = s0 = 0; sn = 0; } }
 	}
-	M32(out) = seen_out;
+	M32(out) = seen_scaled = spd_step(seen_out, speed);
 	c->eax = out; /* (returns the pointer: the callers read the step through it) */
 	xrc_stdcall_ret(c, 1);
 }
@@ -279,10 +518,12 @@ static void XRC_CC m_frame_step(XCtx *c) {
  * [this + 0x40] = -1 ("waiting"), the idle callback [this + 0x38] (loading work while not released), the wait on the
  * event [this + 0x30], [this + 0x34] = 0. With XRC_FRAME_LIMIT a frame already due is released here, after the idle
  * callback, instead of at the pacer's next 1 ms tick. */
+void alba_uw_frame(void); /* (ovr_alba_wide.c) */
 static void XRC_CC m_frame_wait(XCtx *c) {
 	static XFn orig;
 	static u32 wait_fn;
 	u32 s = c->ecx, cb, args[2];
+	alba_uw_frame(); /* (the display mode while a movie is open, the cameras' default aspect: ovr_alba_wide.c) */
 	if (frame_limit <= 0) {
 		if (!orig) orig = xrc_translation_of(0x00c027b0u);
 		orig(c);
@@ -301,11 +542,29 @@ static void XRC_CC m_frame_wait(XCtx *c) {
 	__atomic_store_n((u32 *)(xrc_mem + s + 0x34), 0u, __ATOMIC_RELEASE);
 	xrc_cdecl_ret(c);
 }
+void XRC_CC alba_m_gil_set(XCtx *c), alba_m_gil_add(XCtx *c), alba_m_cp_add(XCtx *c), alba_m_cp_add_all(XCtx *c), alba_m_cp_spend(XCtx *c), alba_m_damage(XCtx *c); /* (ovr_alba_boost.c) */
+void XRC_CC alba_uw_root(XCtx *c), alba_uw_sprite(XCtx *c), alba_uw_glyph(XCtx *c), alba_uw_layout(XCtx *c), alba_uw_cursor(XCtx *c), alba_uw_fmv(XCtx *c), alba_uw_proj(XCtx *c), alba_uw_counter(XCtx *c), alba_uw_mmcam(XCtx *c), alba_uw_mmend(XCtx *c); /* (ovr_alba_wide.c) */
 const XrcManual xrc_manual_game[] = {
 	{0x00d4f000u, m_mss_cpu, "MSS CPU features"},
 	{0x00c027f0u, m_pacer_tick, "frame pacer tick (XRC_FRAME_LIMIT)"},
 	{0x00c02660u, m_frame_step, "frame step (XRC_FRAME_LIMIT: remainder carried)"},
 	{0x00c027b0u, m_frame_wait, "frame wait (XRC_FRAME_LIMIT: released at once if due)"},
+	{0x00987b40u, alba_m_gil_set, "gil set (Boosters: max gil, ovr_alba_boost.c)"},
+	{0x00987b70u, alba_m_gil_add, "gil + delta (Boosters: max gil)"},
+	{0x0098eb60u, alba_m_cp_add, "a character's CP + delta (Boosters: max CP)"},
+	{0x0098ebc0u, alba_m_cp_add_all, "the party's CP + delta (Boosters: max CP)"},
+	{0x0098ed10u, alba_m_cp_spend, "a character's CP - cost (Boosters: max CP)"},
+	{0x004701c0u, alba_m_damage, "a hit's damage (Boosters: one-hit kills, invincible party)"},
+	{0x00d4e680u, alba_uw_root, "aspect: a GUI root's parent matrix squeezed (patched 00778493: ovr_alba_wide.c)"},
+	{0x00d4e690u, alba_uw_sprite, "aspect: a sprite's matrix (patched 008e6d2e)"},
+	{0x00d4e6a0u, alba_uw_glyph, "aspect: text's matrix (patched 008eab80)"},
+	{0x00d4e6b0u, alba_uw_layout, "aspect: the layout cache's matrix (patched 008dc10e)"},
+	{0x00d4e6c0u, alba_uw_cursor, "aspect: the menu cursor's position (patched 0078da40)"},
+	{0x00d4e6d0u, alba_uw_fmv, "aspect: the full-screen composite quad (patched 00c250d9)"},
+	{0x00d4e6e0u, alba_uw_mmcam, "aspect: the minimap's viewport (patched 00890d1d)"},
+	{0x00d4e6f0u, alba_uw_mmend, "aspect: the minimap's viewport back (patched 008910a9)"},
+	{0x00669cd0u, alba_uw_proj, "aspect: a camera's perspective (Hor+ / Vert+)"},
+	{0x008c19c0u, alba_uw_counter, "aspect: a counter widget's matrix"},
 };
 const unsigned xrc_manual_game_n = sizeof xrc_manual_game / sizeof xrc_manual_game[0];
 

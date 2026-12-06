@@ -18,6 +18,15 @@
 00a71010 657
 00a96440 202
 00b0aec0 265
+# 11-30: split tails found by a static scan (a jump from the parent into an uncalled piece right after it; 00667d85
+# was entered with the parent's registers still pushed: "00667d85 returned to 0065bd3c, not to its caller", the first
+# New Bodhum beach battle)
+00667b40 661
+0047da20 132
+0090a7a0 184
+0090a860 201
+00ad49c0 128
+00bc8520 139
 00746960 31
 00746360 1536
 008effc0 768
