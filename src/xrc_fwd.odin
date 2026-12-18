@@ -76,7 +76,7 @@ x_fwd_init :: proc() {
 	if x_fwd_state >= 0 {return}
 	// (default: X_CAT_A_DEFAULT -- off; =1 on, =0 off either way)
 	dflt := X_CAT_A_DEFAULT && x_game_ff13()
-	dfwd := X_FWD_DEFAULT && x_game_ff13() // (XRC_FWD, XRC_DSE, XRC_FRAME_BASE: on for FF13 since 2026-12-17)
+	dfwd := X_FWD_DEFAULT && (x_game_ff13() || x_game_ff132() || os.get_env("XRC_FWD_ALL", context.temp_allocator) == "1") // (XRC_FWD, XRC_DSE, XRC_FRAME_BASE: on for FF13 since 2026-12-17, XIII-2 since 2026-12-18; XRC_FWD_ALL=1: these defaults for any game -- a test)
 	on :: proc(name: string, dflt: bool) -> bool {
 		v := os.get_env(name, context.temp_allocator)
 		return v == "1" || (dflt && v != "0")
@@ -138,6 +138,14 @@ X_FWD_DEFAULT :: true
 // the FF13 override set (--override "Final Fantasy XIII"): the game the switches were measured with
 x_game_ff13 :: proc() -> bool {
 	for s in ([3]string{"Final Fantasy XIII", "Final Fantasy XIII/", "Final Fantasy XIII\\"}) {if strings.has_suffix(OVERRIDE_DIR, s) {return true}}
+	return false
+}
+
+// the XIII-2 override set (--override "Final Fantasy XIII-2", not its test variants): the frame passes on since 2026-12-18
+// -- verify (XRC_FWD_VERIFY + XRC_FRAME_VERIFY) and XRC_GDSE_POISON runs through the first battle and the QTE cinematics
+// after it (game s 0-560) clean; 4 pinned pairs of battle benches all faster, main CPU about -7%
+x_game_ff132 :: proc() -> bool {
+	for s in ([3]string{"Final Fantasy XIII-2", "Final Fantasy XIII-2/", "Final Fantasy XIII-2\\"}) {if strings.has_suffix(OVERRIDE_DIR, s) {return true}}
 	return false
 }
 

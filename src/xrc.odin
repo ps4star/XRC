@@ -1483,6 +1483,8 @@ x_inline_plan :: proc(addrs: []u32, funcs: map[u32]u32) {
 	}
 	// (the candidates on every core: x_inline_one; then in address order into x_inline)
 	x_ipl_cands, x_ipl_maxn, x_ipl_hotmax, x_ipl_hotl, x_ipl_why = cands[:], maxn, hotmax, hotl, why
+	x_inl_stat = os.get_env("XRC_INL_STAT", context.temp_allocator) == "1"
+	x_inl_fp = os.get_env("XRC_INL_FP", context.temp_allocator) == "1"
 	x_ipl_out = make([]X_Inline_Out, len(cands))
 	x_par_run(len(cands), x_inline_one)
 	for o, k in x_ipl_out {
@@ -1504,6 +1506,8 @@ x_ipl_cands: []u32
 x_ipl_out: []X_Inline_Out
 x_ipl_maxn, x_ipl_hotmax, x_ipl_leafmax: int
 x_ipl_hotl: map[u32]bool
+x_inl_stat: bool
+x_inl_fp: bool
 x_ipl_why: u32
 
 x_inline_one :: proc(idx: int) {
@@ -1523,15 +1527,24 @@ x_inline_one :: proc(idx: int) {
 		x_fwd_inl_body = true
 		xl := x_translate(a, funcs[a], nofwd = !x_inl_fwd)
 		x_fwd_inl_body = false // (XRC_FWD locals in an inline body only with XRC_INL_FWD: declared in its block)
-		ok := xl.ok && (xl.nins <= maxn || (a in hotl && xl.nins <= hotmax)) && !xl.uses_fp && !xl.uses_mm && !xl.fret
 		body := strings.to_string(xl.b)
+		// (XRC_INL_FP=1: an x87 body too -- its f0.. / x_fsw / x_fcw block-local, x_fcw from c->fcw (XRC_FCW_INIT) as at a
+		// function entry; not one that returns in st0 (fret) or loads the control word)
+		fp_ok := !xl.uses_fp || (x_inl_fp && !xl.fret && !x_contains(body, "XRC_FLDCW"))
+		ok := xl.ok && (xl.nins <= maxn || (a in hotl && xl.nins <= hotmax)) && fp_ok && !xl.uses_mm && !xl.fret
 		if ok {for w in BAD {if x_contains(body, w) {ok = false; break}}}
-		if !ok && leafmax > 0 && xl.ok && xl.nins <= leafmax && !xl.uses_fp && !xl.uses_mm && !xl.fret && !x_contains(body, "XCALL") {
+		if !ok && leafmax > 0 && xl.ok && xl.nins <= leafmax && fp_ok && !xl.uses_mm && !xl.fret && !x_contains(body, "XCALL") {
 			ok = true
 			for w in BAD {if x_contains(body, w) {ok = false; break}}
 		}
 		calls := x_contains(body, "XCALL")
 		if ok && !x_contains(body, "XRC_RETURN(") {ok = false} // (it never returns: nothing to gain)
+		if !ok && xl.ok && xl.uses_fp && !xl.uses_mm && x_inl_stat { // (XRC_INL_STAT=1: candidates turned down for x87 alone)
+			okf := (xl.nins <= maxn || (a in hotl && xl.nins <= hotmax))
+			bw := false
+			for w in BAD {if x_contains(body, w) {bw = true; break}}
+			if okf && !bw && x_contains(body, "XRC_RETURN(") {fmt.printf("xrc: inl-fp %08x nins %d fret %v hot %v\n", a, xl.nins, xl.fret, a in hotl)}
+		}
 		if a == why {
 			bw := ""
 			for w in BAD {if x_contains(body, w) {bw = w}}
@@ -1540,6 +1553,13 @@ x_inline_one :: proc(idx: int) {
 		if ok {
 			il := X_Inline{nins = xl.nins, uses_x = xl.uses_x, uses_f = xl.uses_f, uses_ffl = xl.uses_ffl}
 			if xl.fwd_decl != "" {il.decl = strings.clone(xl.fwd_decl)}
+			if xl.uses_fp { // (XRC_INL_FP)
+				fd := strings.builder_make(context.temp_allocator)
+				strings.write_string(&fd, "    double f0 = 0")
+				for q in 1 ..< max(xl.fmax, 1) {fmt.sbprintf(&fd, ", f%d = 0", q)}
+				strings.write_string(&fd, "; u32 x_fsw = 0, x_fcw = 0x27f; (void)x_fsw; XRC_FCW_INIT\n")
+				il.decl = strings.concatenate({il.decl, strings.to_string(fd)})
+			}
 			t := x_inline_rename(body)
 			if xl.uses_x { // X[k] -> XI[k], and which k
 				bx := strings.builder_make()
@@ -2188,6 +2208,7 @@ cmd_xrc :: proc(args: []string) -> int {
 	covered := make(map[u32]string)
 	wrapped := make(map[u32]bool)
 	x_fast = make(map[u32]bool)
+	no_fast := os.get_env("XRC_NO_FAST", context.temp_allocator) == "1" // (a test: direct calls to the translations, not the fast overrides -- the direct ABI, inlining)
 	if txt, okc := override_table(); okc {
 		for line in strings.split_lines_iterator(&txt) {
 			if len(line) == 0 || line[0] == '#' {continue}
@@ -2196,7 +2217,7 @@ cmd_xrc :: proc(args: []string) -> int {
 			if ca, okh := hex_u32(f[0]); okh {
 				// wrapped: translated as usual, but only ever reached through the dispatcher (a hand-written function
 				// there falls back to the translation)
-				if f[1] == "wrapped" {wrapped[ca] = true} else if f[1] == "fast" {x_fast[ca] = true} else {covered[ca] = strings.clone(f[1])}
+				if f[1] == "wrapped" {wrapped[ca] = true} else if f[1] == "fast" {if !no_fast {x_fast[ca] = true}} else {covered[ca] = strings.clone(f[1])}
 			}
 		}
 	}
