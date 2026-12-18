@@ -58,6 +58,7 @@ x_fb_verify := false
 // (x_gdse below). Only frames whose address never escapes, without SEH / C++ EH (fs: accesses, the CRT's frame
 // helpers): no reader the CFG does not show.
 x_gdse_on := false
+x_gdse_sub := false // (XRC_GDSE_SUB: byte / word mov stores too)
 x_gdse_xmm := false // (XRC_GDSE_XMM: movss / movd / movq / movsd / movaps / movups / movdqa / movdqu stores of an xmm register too)
 x_fwd_lo: u32 = 0
 x_fwd_hi: u32 = 0xffffffff
@@ -76,6 +77,7 @@ x_fwd_init :: proc() {
 	x_dse_on = on("XRC_DSE", dfwd)
 	x_fb_on = on("XRC_FRAME_BASE", dfwd)
 	x_gdse_on = on("XRC_GDSE", dfwd) && x_dse_on
+	x_gdse_sub = on("XRC_GDSE_SUB", dfwd) && x_gdse_on // (default with XRC_GDSE since 2026-12-18: +1201 stores, xmb -1.83% over 37 changed fns, 26 faster / 3 slower, 0 mismatches; verify bat+field 0)
 	x_gdse_xmm = on("XRC_GDSE_XMM", dfwd) && x_gdse_on // (default with XRC_GDSE since 2026-12-18: xmb 0 mismatches, the 1 timed fn -2.5%; verify bat+field 0)
 	x_inl_fwd = on("XRC_INL_FWD", dfwd) && x_fwd_state == 1 // (default with XRC_FWD since 2026-12-17: xmb changed-code -0.15%, 0 mismatches)
 	{ // (XRC_FWD_LDGEN: default 2 for FF13 since 2026-12-17 -- xmb -0.21% over 316 changed fns, 160 faster / 29 slower,
@@ -901,6 +903,7 @@ x_gdse :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32, f: ^X_Stk_Fn, ac
 		if !seen[k] || plan.dse[k] || a.cp || a.via || a.kind != 1 || !a.w || i.xop != .None {continue}
 		sz: i32 = 0
 		if a.sz == 4 && i.inst.mnemonic == .MOV && mi_is0(i) && !i.p66 && i.inst.ops[0].size == 4 {sz = 4}
+		if sz == 0 && x_gdse_sub && i.inst.mnemonic == .MOV && mi_is0(i) && (i.inst.ops[0].size == 1 || i.inst.ops[0].size == 2) && a.sz == i32(i.inst.ops[0].size) {sz = a.sz}
 		if sz == 0 && x_gdse_xmm && i.inst.operand_count == 2 && i.inst.ops[0].kind == .MEMORY && i.inst.ops[1].kind == .REGISTER && x86.reg_class(i.inst.ops[1].reg) == x86.REG_XMM {
 			osz := i32(i.inst.ops[0].size)
 			#partial switch i.inst.mnemonic {
