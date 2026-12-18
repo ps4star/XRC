@@ -52,6 +52,13 @@ x_fwd_ldalu := false // (XRC_FWD_LDGEN_ALU, default on with LDGEN, =0 off: cmp /
 x_fwd_pp := false // (XRC_FWD_PP=1: push r32 / pop r32 through the slots; off: 2026-12-17 xmb 28 faster / 54 slower, real runs lost 5 of 6 pairs)
 x_fwd_ldloc := false // (XRC_FWD_LDGEN=2: a load's local only within its basic block -- local CSE, short live ranges)
 x_fb_verify := false
+// XRC_GDSE (2026-12-17, codegen idea 1; default on for FF13 with XRC_DSE, =0 off) -- xmb 2026-12-17: 11147 stores (536 before),
+// 0 mismatches over 2489 pure fns, changed-code -0.61% (59 faster / 15 slower); verify.sh bat + field 0 mismatches.: dead frame stores by liveness -- a
+// dword `mov [frame], r/imm` whose slot no path reads before it is overwritten or the function leaves is dropped
+// (x_gdse below). Only frames whose address never escapes, without SEH / C++ EH (fs: accesses, the CRT's frame
+// helpers): no reader the CFG does not show.
+x_gdse_on := false
+x_gdse_xmm := false // (XRC_GDSE_XMM: movss / movd / movq / movsd / movaps / movups / movdqa / movdqu stores of an xmm register too)
 x_fwd_lo: u32 = 0
 x_fwd_hi: u32 = 0xffffffff
 
@@ -68,6 +75,8 @@ x_fwd_init :: proc() {
 	x_fwd_verify = os.get_env("XRC_FWD_VERIFY", context.temp_allocator) == "1"
 	x_dse_on = on("XRC_DSE", dfwd)
 	x_fb_on = on("XRC_FRAME_BASE", dfwd)
+	x_gdse_on = on("XRC_GDSE", dfwd) && x_dse_on
+	x_gdse_xmm = on("XRC_GDSE_XMM", dfwd) && x_gdse_on // (default with XRC_GDSE since 2026-12-18: xmb 0 mismatches, the 1 timed fn -2.5%; verify bat+field 0)
 	x_inl_fwd = on("XRC_INL_FWD", dfwd) && x_fwd_state == 1 // (default with XRC_FWD since 2026-12-17: xmb changed-code -0.15%, 0 mismatches)
 	{ // (XRC_FWD_LDGEN: default 2 for FF13 since 2026-12-17 -- xmb -0.21% over 316 changed fns, 160 faster / 29 slower,
 	  // 0 mismatches; =1 the whole-function form, +0.06%: longer live ranges; =0 off)
@@ -173,6 +182,24 @@ fwd_overlap :: proc(a: Fwd_Pos, asz: i32, b: Fwd_Pos, bsz: i32, e_and: i32, alig
 	return lo(a, e_and, align) < hi(b, bsz, e_and) && lo(b, e_and, align) < hi(a, asz, e_and)
 }
 
+// per instruction: its frame access (x_fwd_plan step 2)
+Fwd_Acc :: struct {
+	pos:      Fwd_Pos,
+	sz:       i32,
+	kind:     u8, // 0 none, 1 keyed frame access, 2 frame access at an unknown offset, 3 non-frame access
+	w:        bool,
+	r:        bool,
+	gen:      bool, // a dword store through x_store (the whitelist)
+	kill_all: bool,
+	push:     i32,  // bytes an implicit push writes at esp - push
+	call_k:   i32,  // a call: the argument bytes above esp it may write (-1: everything)
+	is_call:  bool,
+	ebp_base: bool, // (a non-frame access with ebp as its base)
+	via:      bool, // (XRC_FWD_FAV: a frame access through a register known to hold a frame address)
+	cp:       bool, // (in a copy run)
+	vec:      bool, // (XRC_FWD_VEC: movaps / movups / movdqa / movdqu between an xmm register and memory)
+}
+
 x_fwd_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32) -> (plan: Fwd_Plan, ok: bool) {
 	x_fwd_init()
 	if x_fwd_state != 1 && !x_dse_on && !x_fb_on {return}
@@ -253,22 +280,7 @@ x_fwd_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32) -> (plan: Fw
 	}
 
 	// 2. per instruction: its frame access (position, size, read / written), escapes, calls
-	Acc :: struct {
-		pos:      Fwd_Pos,
-		sz:       i32,
-		kind:     u8, // 0 none, 1 keyed frame access, 2 frame access at an unknown offset, 3 non-frame access
-		w:        bool,
-		r:        bool,
-		gen:      bool, // a dword store through x_store (the whitelist)
-		kill_all: bool,
-		push:     i32,  // bytes an implicit push writes at esp - push
-		call_k:   i32,  // a call: the argument bytes above esp it may write (-1: everything)
-		is_call:  bool,
-		ebp_base: bool, // (a non-frame access with ebp as its base)
-		via:      bool, // (XRC_FWD_FAV: a frame access through a register known to hold a frame address)
-		cp:       bool, // (in a copy run)
-		vec:      bool, // (XRC_FWD_VEC: movaps / movups / movdqa / movdqu between an xmm register and memory)
-	}
+	Acc :: Fwd_Acc
 	acc := make([]Acc, n, ta)
 	escaped := false
 	copy_skip := 0
@@ -749,6 +761,7 @@ x_fwd_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32) -> (plan: Fw
 			if plan.dse[k] {plan.st[k] = -1}
 		}
 	}
+	if x_gdse_on && !escaped {x_gdse(xl, ins, entry, size, &f, acc[:], seen, E, B, e_and, align, &plan)}
 	ok = true
 	return
 }
@@ -853,4 +866,156 @@ x_fwd_decl :: proc(plan: ^Fwd_Plan) -> string {
 	}
 	if !first {strings.write_string(&sb, ";\n")}
 	return strings.to_string(sb)
+}
+
+// XRC_GDSE: dead frame dword stores by a backward liveness data flow over the slots of x_fwd_plan's candidate stores
+// (`mov [frame], r32 / imm32` at a known position). A slot is read (live) by any other access that overlaps it, by
+// pop / popf / popad (at esp) and leave (at ebp), by a call's argument bytes (all slots for a call whose argument count
+// is not known), and at a way out of the function -- ret, a tail jump, a jump out of it -- everything at or above esp
+// (the return address, the arguments: the caller's). Anything not modelled (an access at an unknown frame offset, a
+// kill-all, a size the decoder does not give, an exit with esp unknown) reads every slot. The caller guarantees the
+// frame never escapes (no pointer to it: no reader the flow does not see -- another thread, a callee through a
+// pointer); frames with SEH / C++ EH are left alone (a handler reads the locals after a fault or a throw).
+@(private = "file")
+x_gdse :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32, f: ^X_Stk_Fn, acc: []Fwd_Acc, seen: []bool, E, B: []Fwd_Pos, e_and, align: i32, plan: ^Fwd_Plan) {
+	n := len(ins)
+	ta := context.temp_allocator
+	for &i, k in ins {
+		if !seen[k] {continue}
+		for q in 0 ..< int(i.inst.operand_count) {
+			if i.inst.ops[q].kind == .MEMORY && (i.inst.ops[q].mem.segment == 5 || i.inst.ops[q].mem.segment == 6) {return} // (fs: / gs: -- SEH)
+		}
+		if i.inst.mnemonic == .CALL && i.inst.operand_count > 0 && i.inst.ops[0].kind == .RELATIVE {
+			t := rx_rel_target(&i, 0)
+			if t in cfg_prologs || t in cfg_epilogs {return} // (__SEH_prolog4, __EH_prolog3 ...: EH, and they work on this frame)
+		}
+	}
+	// the candidates and their slots
+	cand := make([dynamic]Fwd_Pos, 0, 64, ta)
+	csz := make([dynamic]i32, 0, 64, ta)
+	cidx := make([]i32, n, ta)
+	for k in 0 ..< n {
+		cidx[k] = -1
+		a := &acc[k]
+		i := &ins[k]
+		if !seen[k] || plan.dse[k] || a.cp || a.via || a.kind != 1 || !a.w || i.xop != .None {continue}
+		sz: i32 = 0
+		if a.sz == 4 && i.inst.mnemonic == .MOV && mi_is0(i) && !i.p66 && i.inst.ops[0].size == 4 {sz = 4}
+		if sz == 0 && x_gdse_xmm && i.inst.operand_count == 2 && i.inst.ops[0].kind == .MEMORY && i.inst.ops[1].kind == .REGISTER && x86.reg_class(i.inst.ops[1].reg) == x86.REG_XMM {
+			osz := i32(i.inst.ops[0].size)
+			#partial switch i.inst.mnemonic {
+			case .MOVSS, .MOVD: if osz == 4 {sz = 4}
+			case .MOVQ, .MOVSD, .MOVLPS, .MOVLPD: if osz == 8 {sz = 8}
+			case .MOVAPS, .MOVUPS, .MOVDQA, .MOVDQU, .MOVAPD, .MOVUPD: if osz == 16 {sz = 16}
+			}
+		}
+		if sz == 0 {continue}
+		s := -1
+		for c, q in cand {if c == a.pos && csz[q] == sz {s = q; break}}
+		if s < 0 {
+			if len(cand) >= 1024 {continue}
+			s = len(cand)
+			append(&cand, a.pos)
+			append(&csz, sz)
+		}
+		cidx[k] = i32(s)
+	}
+	nc := len(cand)
+	if nc == 0 {return}
+	cw := (nc + 63) / 64
+	mark :: proc(m: []u64, cand: []Fwd_Pos, csz: []i32, p: Fwd_Pos, sz: i32, e_and, align: i32) {
+		for c, s in cand {if fwd_overlap(c, csz[s], p, sz, e_and, align) {m[s >> 6] |= 1 << u64(s & 63)}}
+	}
+	GEN := make([]u64, n * cw, ta)
+	EXIT := make([]u64, n * cw, ta)
+	ALL := make([]bool, n, ta)  // (reads every slot)
+	XALL := make([]bool, n, ta) // (leaves with every slot live)
+	ABOVE :: i32(0x10000000)
+	for k in 0 ..< n {
+		if !seen[k] {continue}
+		a := &acc[k]
+		i := &ins[k]
+		mn := i.inst.mnemonic
+		gm := GEN[k * cw:][:cw]
+		if a.kill_all || a.kind == 2 {ALL[k] = true}
+		if a.kind == 1 && cidx[k] < 0 {
+			osz: i32 = -1
+			for q in 0 ..< int(i.inst.operand_count) {if i.inst.ops[q].kind == .MEMORY {osz = i32(i.inst.ops[q].size); break}}
+			if osz <= 0 || osz > 16 || a.pos.b == 2 {ALL[k] = true} else {mark(gm, cand[:], csz[:], a.pos, max(a.sz, osz), e_and, align)}
+		}
+		#partial switch mn {
+		case .POP, .POPF, .POPFD:
+			nb: i32 = i.p66 ? 2 : 4
+			if E[k].b == 2 {ALL[k] = true} else {mark(gm, cand[:], csz[:], E[k], nb, e_and, align)}
+		case .LEAVE:
+			if B[k].b == 2 {ALL[k] = true} else {mark(gm, cand[:], csz[:], B[k], 4, e_and, align)}
+		case .CALL:
+			if a.is_call {
+				if a.call_k < 0 || E[k].b == 2 {ALL[k] = true} else if a.call_k > 0 {mark(gm, cand[:], csz[:], E[k], a.call_k, e_and, align)}
+			}
+		}
+		// ways out
+		sc := f.succ[f.start[k]:f.start[k + 1]]
+		out := false
+		if len(sc) == 0 {
+			#partial switch f.ops[k].k {
+			case .Ret, .Tail: out = true
+			case: XALL[k] = true
+			}
+		}
+		if (rx_is_jcc(mn) || mn == .JMP) && i.inst.operand_count > 0 {
+			if i.inst.ops[0].kind == .RELATIVE {
+				t := rx_rel_target(i, 0)
+				if t < entry || t >= entry + size {out = true}
+			} else if len(sc) == 0 {XALL[k] = true}
+		}
+		if out {
+			if E[k].b == 2 {XALL[k] = true} else {mark(EXIT[k * cw:][:cw], cand[:], csz[:], E[k], ABOVE, e_and, align)}
+		}
+	}
+	// backward to a fixed point: IN = ALL ? every slot : (OUT - this store's slot) | GEN; OUT = EXIT | the successors' IN
+	IN := make([]u64, n * cw, ta)
+	OUT := make([]u64, cw, ta)
+	full := make([]u64, cw, ta)
+	for s in 0 ..< nc {full[s >> 6] |= 1 << u64(s & 63)}
+	conv := false
+	for pass := 0; pass < 200; pass += 1 {
+		ch := false
+		for k := n - 1; k >= 0; k -= 1 {
+			if !seen[k] {continue}
+			im := IN[k * cw:][:cw]
+			if ALL[k] {
+				for w in 0 ..< cw {if im[w] != full[w] {im[w] = full[w]; ch = true}}
+				continue
+			}
+			if XALL[k] {copy(OUT, full)} else {copy(OUT, EXIT[k * cw:][:cw])}
+			for s in f.succ[f.start[k]:f.start[k + 1]] {
+				sm := IN[int(s) * cw:][:cw]
+				for w in 0 ..< cw {OUT[w] |= sm[w]}
+			}
+			if c := cidx[k]; c >= 0 {OUT[c >> 6] &~= 1 << u64(c & 63)}
+			gm := GEN[k * cw:][:cw]
+			for w in 0 ..< cw {
+				v := OUT[w] | gm[w]
+				if v != im[w] {im[w] = v; ch = true}
+			}
+		}
+		if !ch {conv = true; break}
+	}
+	if !conv {return}
+	// a candidate store whose slot is not live after it: dead
+	for k in 0 ..< n {
+		c := cidx[k]
+		if c < 0 {continue}
+		if XALL[k] {continue}
+		copy(OUT, EXIT[k * cw:][:cw])
+		for s in f.succ[f.start[k]:f.start[k + 1]] {
+			sm := IN[int(s) * cw:][:cw]
+			for w in 0 ..< cw {OUT[w] |= sm[w]}
+		}
+		if OUT[c >> 6] & (1 << u64(c & 63)) == 0 {
+			plan.dse[k] = true
+			plan.st[k] = -1
+		}
+	}
 }

@@ -303,6 +303,7 @@ Every variable is optional. The defaults are the settings the FINAL FANTASY XIII
 | `XRC_FWD_FAV=0` | with `XRC_FWD` | Accesses through a register (or a spill slot) known to hold a frame address resolved to their slot, from a forward data flow over the function. |
 | `XRC_FWD_VEC=0` | with `XRC_FWD` | 16-byte slots: `movaps` / `movups` / `movdqa` / `movdqu` stores forwarded to same-size loads (an `X128` local). |
 | `XRC_FWD_LDGEN=N` | 2 with `XRC_FWD` | Loads set the slot's local too, so a later load of the same slot reads the local: `2` within a basic block (short live ranges), `1` across the function (measured no faster), `0` off. `XRC_FWD_LDGEN_ALU=0`: only `mov` loads, not `cmp` / `test` / `add` ... reads. |
+| `XRC_GDSE=0` | with `XRC_DSE` | Dead frame stores by liveness: a `mov [frame], r32/imm32` whose slot no path reads before it is overwritten or the function returns is dropped (a backward data flow over the CFG; calls read their argument bytes, a return or tail jump everything at or above `esp`). Only frames that do not escape and have no SEH / C++ EH. FINAL FANTASY XIII: 11,147 stores (536 with `XRC_DSE` alone), micro A/B -0.61% over the changed functions with no differences. `XRC_GDSE_XMM=0`: only general-register stores, not `movss` / `movq` / `movaps` ... of an xmm register. |
 | `XRC_FWD_PP=1` | off | `push r32` / `pop r32` through the slots too. Measured slower on FINAL FANTASY XIII. |
 
 ### Checking and debugging
@@ -802,7 +803,8 @@ All of these are on by default unless noted, and each has a switch to turn it of
 - **Frame-slot forwarding** (`src/xrc_fwd.odin`, `XRC_FWD`; on for FINAL FANTASY XIII). Guest memory is one array to
   the host compiler, so any store may change what the next load reads, and a value spilled to the stack is reloaded
   from memory. In a function whose frame does not escape, stores to stack slots also go to C locals and later loads
-  read those, through inlined bodies, xmm and 16-byte slots, and registers that hold frame addresses. Each step was
+  read those, through inlined bodies, xmm and 16-byte slots, and registers that hold frame addresses. Stores no path
+  reads before the function returns are dropped (`XRC_GDSE`). Each step was
   checked with `XRC_FWD_VERIFY=1` (no differences in battle and field runs) and kept only when it measured faster.
 - **Devirtualization.** An indirect call site (a virtual method or function pointer) gets a guarded fast path if a
   profile saw at least 90% of its calls go to one function, or 95% to two. `if (target == F)` runs F's inlined body
