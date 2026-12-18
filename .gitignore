@@ -10,3 +10,9 @@
 
 # the examples' build folders
 examples/*/build/
+
+# local backups and switched-off copies
+*.orig
+*.pre_*
+*.off
+examples/*/out/

@@ -44,8 +44,8 @@ rd_ident :: #force_inline proc(ch: u8) -> bool {
 // the instruction emitted from start on, its address the constant a: its reads through _ea as values
 x_rdata_fold :: proc(xl: ^Xlat, start: int, a: u32) {
 	seg := string(xl.b.buf[start:])
-	if strings.index(seg, "(_ea") < 0 && strings.index(seg, ", _ea)") < 0 {return}
-	if strings.index(seg, "XST(_ea") >= 0 || strings.index(seg, "XSTX(_ea") >= 0 {return} // (a store)
+	if x_index(seg, "(_ea") < 0 && x_index(seg, ", _ea)") < 0 {return}
+	if x_index(seg, "XST(_ea") >= 0 || x_index(seg, "XSTX(_ea") >= 0 {return} // (a store)
 	out := strings.builder_make(context.temp_allocator)
 	i := 0
 	folded := false
@@ -53,7 +53,7 @@ x_rdata_fold :: proc(xl: ^Xlat, start: int, a: u32) {
 		// a 128-bit load, XLD(target, _ea): XLDC(target, the four dwords)
 		if strings.has_prefix(seg[i:], "XLD(") && (i == 0 || !rd_ident(seg[i - 1])) {
 			j := i + 4
-			c := strings.index(seg[j:], ", _ea)")
+			c := x_index(seg[j:], ", _ea)")
 			if c < 0 {return}
 			tgt := seg[j:j + c]
 			for ch in transmute([]u8)tgt {if !rd_ident(ch) && ch != '[' && ch != ']' && ch != '.' {return}} // (X[0], XI[1], _s)

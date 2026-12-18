@@ -26,7 +26,8 @@
  * Not taken from the mod: its title-screen and "cinema" vertex-shader constant scaling (hard-wired values), its FOV
  * keys, bloom / DoF / minimap / volume options.
  * Switches: XRC_ULTRAWIDE=0 the retail stretch at any shape; XRC_UW_OFF=bits (tests): 1 the 3D, 2 the GUI trees,
- * 4 the sprite / text / layout / counter fixes, 8 the cursor, 16 the movie letterbox and the composite quad.
+ * 4 the sprite / text / layout / counter fixes, 8 the cursor, 16 the movie letterbox and the composite quad, 32 the
+ * cull of the GUI off the canvas, 64 the cut of the GUI across its edge, 128 the Historia Crux's fov past 32:9.
  * Addresses: the GraphicsManager [0516720c] (+0xc width, +0x10 height, +0x30 display mode). */
 #include <math.h>
 #include <stdio.h>
@@ -76,7 +77,7 @@ static int uw_off = -1;  /* XRC_UW_OFF */
 static int uw_mode;      /* 0 16:9 (or off), 1 wider, 2 narrower */
 static float uw_k = 1.0f, uw_xo, uw_ky = 1.0f, uw_yo, uw_asp = 16.0f / 9.0f;
 static u32 uw_w, uw_h;
-static unsigned uw_n[10]; /* (XRC_UW_LOG=1: each hook's calls and changes, logged every 600 frames) */
+static unsigned uw_n[12]; /* (XRC_UW_LOG=1: each hook's calls and changes, logged every 600 frames) */
 /* the screen's shape (the GraphicsManager's size; cheap: every hook asks) */
 static int uw_on(int grp) {
 	u32 gm = M32(X2_GM), w, h;
@@ -166,6 +167,9 @@ static void anc_x(u32 n) {
 }
 /* the minimap's layer (00890ab0's object +0x34, noted each frame by alba_uw_mmcam) */
 static u32 mm_root;
+/* the Historia Crux's sprites drawn (alba_uw_sprite: a count, its change once a frame -- hist_on -- the Crux open) */
+static unsigned long long hist_seen;
+static int hist_on;
 /* rep movsd of 16 dwords from esi into the caller's [esp + off] (the instructions a hook's call replaced) */
 static u32 copy16(XCtx *c, u32 off) {
 	u32 d = c->esp + 4u + off;
@@ -174,6 +178,97 @@ static u32 copy16(XCtx *c, u32 off) {
 	return d;
 }
 
+
+/* the GUI drawn off the 1280 x 720 canvas (2026-12-15): at 16:9 off the screen, but in the pillars (wider) or the bars
+ * (narrower) once the canvas is squeezed into the middle -- the menus' panes slid out to the left (the main menu's
+ * list under a submenu, list rows parked at x -512 / -912, a highlight at -600) and, at 4:3, the battle HUD's
+ * ATB gauge stem below the bottom edge. A sprite (its quad: the matrix's translation + w x row 0 + h x row 1, w h the
+ * node's +0x100 / +0x104) or a text (its width the node's +0x138, either side of its origin; 64 high) that lies wholly
+ * outside the canvas, measured before the squeeze, is moved far off the screen. Not the trees drawn as wide as the
+ * screen (the Historia Crux's, the map's) nor the minimap's. XRC_UW_OFF bit 32: off. */
+static int uw_cull_tree(u32 n) {
+	u32 p = n;
+	int i;
+	if (uw_off & 32) return 0;
+	if (uw_mode == 1 && hist_root(root_of(n))) return 0;
+	for (i = 0; i < 16 && ptr_ok(p); i++, p = M32(p + 4)) if (p == mm_root || map_parent(p)) return 0;
+	return 1;
+}
+static float ux(float x) { return uw_mode == 1 ? (x - uw_xo) / uw_k : x; }
+static float uy(float y) { return uw_mode == 2 ? (y - uw_yo) / uw_ky : y; }
+static int uw_out(float x0, float x1, float y0, float y1) {
+	const float mg = 2.0f;
+	return x1 < -mg || x0 > 1280.0f + mg || y1 < -mg || y0 > 720.0f + mg;
+}
+static void uw_hide(u32 m) { wf(m + 0x30, -1.0e5f); wf(m + 0x34, -1.0e5f); uw_n[10]++; }
+/* a GUI sprite across the canvas's edge (2026-12-16: the Monsters page's list rows slid out to the left, the header
+ * rules running into the pillar): at 16:9 the screen's edge cuts it; here its quad is cut at the canvas's edge instead
+ * -- its 6 vertices (32 bytes each: x y u v in the GUI's 1280 x 720 space after the squeeze, then the color), the uvs
+ * interpolated along the cut edge. The writers: 008e6cf0 (a sprite: its quad at its first argument, cut when the next
+ * GUI hook runs or before the next draw -- hle_d3d9.c xrc_draw_pre: the game writes it after the hook, draws it later in
+ * a batch), 008dc090's loop (alba_uw_lquad) and 008dfeb0 (a 9-piece panel: alba_uw_nine). An axis-aligned quad only (a
+ * rotated one is left as it is). XRC_UW_OFF bit 64: off */
+static u32 vx_pend;
+/* v: 6 vertices, two triangles of an axis-aligned quad in any order (a corner may repeat, a side may be 0 long). Cut
+ * along axis ax (0 x, 1 y) to lo..hi: each vertex moved to the range, its uv from the vertex across the quad on the same
+ * line (the same other coordinate, the other end) -- none such, or a vertex off the quad's two ends: left as it is */
+static int vx_cut(u32 v, int ax, float lo, float hi) {
+	float p[6][4], np[6][4], a0 = 1e30f, a1 = -1e30f;
+	int i, j, ch = 0;
+	for (i = 0; i < 6; i++) for (j = 0; j < 4; j++) p[i][j] = rf(v + 32 * i + 4 * j);
+	for (i = 0; i < 6; i++) {
+		if (!(p[i][ax] > -1e5f && p[i][ax] < 1e5f && p[i][ax ^ 1] > -1e5f && p[i][ax ^ 1] < 1e5f)) return 0;
+		a0 = fminf(a0, p[i][ax]); a1 = fmaxf(a1, p[i][ax]);
+	}
+	if (a0 >= lo - 0.01f && a1 <= hi + 0.01f) return 0;
+	if (!(a1 - a0 > 1e-3f)) return 0;
+	for (i = 0; i < 6; i++) {
+		float na;
+		int q = -1;
+		if (fabsf(p[i][ax] - a0) > 1e-3f && fabsf(p[i][ax] - a1) > 1e-3f) return 0; /* (not a corner: rotated) */
+		for (j = 0; j < 6; j++) if (fabsf(p[j][ax ^ 1] - p[i][ax ^ 1]) < 1e-3f && fabsf(p[j][ax] - p[i][ax]) > 1e-3f) { q = j; break; }
+		if (q < 0) return 0;
+		memcpy(np[i], p[i], sizeof np[i]);
+		na = fminf(fmaxf(p[i][ax], lo), hi);
+		if (na != p[i][ax]) {
+			float t = (na - p[i][ax]) / (p[q][ax] - p[i][ax]);
+			np[i][ax] = na; np[i][2] = p[i][2] + (p[q][2] - p[i][2]) * t; np[i][3] = p[i][3] + (p[q][3] - p[i][3]) * t;
+			ch = 1;
+		}
+	}
+	if (!ch) return 0;
+	for (i = 0; i < 6; i++) for (j = 0; j < 4; j++) wf(v + 32 * i + 4 * j, np[i][j]);
+	return 1;
+}
+static void vx_quad(u32 v) {
+	if (!v || !ptr_ok(v) || v > 0xfffffe00u || !uw_mode) return;
+	if (uw_mode == 1 ? vx_cut(v, 0, uw_xo, uw_xo + uw_k * 1280.0f) : vx_cut(v, 1, uw_yo, uw_yo + uw_ky * 720.0f)) uw_n[11]++;
+}
+static void vx_clip(void) { u32 v = vx_pend; vx_pend = 0; vx_quad(v); }
+static void uw_cull_sprite(u32 n, u32 m) {
+	float tx, ty, ax, ay, bx, by, x0, x1, y0, y1, w, h;
+	if (!ptr_ok(n) || !uw_cull_tree(n)) return;
+	w = (float)(int)M32(n + 0x100); h = (float)(int)M32(n + 0x104);
+	if (M32(n + 0x108) & 8) return; /* (its height scaled by a constant: not measured) */
+	if (w <= 0.0f || h <= 0.0f || w > 8192.0f || h > 8192.0f) return;
+	tx = rf(m + 0x30); ty = rf(m + 0x34);
+	ax = tx + w * rf(m); ay = ty + w * rf(m + 4); bx = tx + h * rf(m + 0x10); by = ty + h * rf(m + 0x14);
+	{ float cx = ax + bx - tx, cy = ay + by - ty;
+	  x0 = fminf(fminf(tx, ax), fminf(bx, cx)); x1 = fmaxf(fmaxf(tx, ax), fmaxf(bx, cx));
+	  y0 = fminf(fminf(ty, ay), fminf(by, cy)); y1 = fmaxf(fmaxf(ty, ay), fmaxf(by, cy)); }
+	if (!(x0 == x0) || !(y0 == y0) || !(x1 == x1) || !(y1 == y1)) return;
+	if (uw_out(ux(x0), ux(x1), uy(y0), uy(y1))) uw_hide(m);
+}
+static void uw_cull_text(u32 n, u32 m) {
+	float x, y, w, sx, sy;
+	if (!ptr_ok(n) || !uw_cull_tree(n)) return;
+	w = rf(n + 0x138);
+	if (!(w > 0.0f && w < 8192.0f)) return;
+	sx = fabsf(rf(m)); sy = fabsf(rf(m + 0x14));
+	if (!(sx > 0.0f && sx < 64.0f && sy > 0.0f && sy < 64.0f)) return;
+	x = rf(m + 0x30); y = rf(m + 0x34);
+	if (uw_out(ux(x - w * sx), ux(x + w * sx), uy(y - 64.0f * sy), uy(y + 64.0f * sy))) uw_hide(m);
+}
 /* 00778493 (in 00777ad0, a GUI node's world matrix: ebx the node, esi its parent): the parent matrix in eax -- the
  * parent's world one, or (no parent) an identity at [esp + 0x2c0] -- squeezed for a root; identity for the map's layer
  * (ultrawide) and the minimap's (any shape: its camera is squeezed, alba_uw_mmcam) (patched: call here, then jmp 007784ac) */
@@ -194,13 +289,21 @@ void XRC_CC alba_uw_root(XCtx *c) {
  * matrix passed squeezed; else in the Historia's trees as the mod has them */
 void XRC_CC alba_uw_sprite(XCtx *c) {
 	u32 m = copy16(c, 0x60);
+	vx_clip(); /* (the last sprite's quad, written by now) */
 	uw_n[2]++;
 	if (uw_on(4)) {
 		if (c->eax) squeeze(m);
 		else if (uw_mode == 1) {
 			int g = hist_root(root_of(c->ebx));
+			if (g) hist_seen++;
 			if (g == 1) squeeze(m);
 			else if (g == 2 && rf(m + 0x30) >= 295.0f) wf(m + 0x30, rf(m + 0x30) + 40.0f);
+		}
+		uw_cull_sprite(c->ebx, m);
+		if (!(uw_off & 64) && ptr_ok(c->ebx) && uw_cull_tree(c->ebx)) { /* (its quad cut at the canvas's edge once written: vx_clip) */
+			extern void (*xrc_draw_pre)(void);
+			xrc_draw_pre = vx_clip;
+			vx_pend = M32(c->esp + 4u + 0x1cu);
 		}
 	}
 	xrc_cdecl_ret(c);
@@ -208,6 +311,7 @@ void XRC_CC alba_uw_sprite(XCtx *c) {
 /* 008eab80 (in 008eab50, text: ebx the node): the copy to [esp + 0xd0], then the mod's glyph gates */
 void XRC_CC alba_uw_glyph(XCtx *c) {
 	u32 m = copy16(c, 0xd0), n = c->ebx;
+	vx_clip();
 	uw_n[3]++;
 	if (uw_on(4)) {
 		int g = uw_mode == 1 ? hist_root(root_of(n)) : 0;
@@ -217,12 +321,14 @@ void XRC_CC alba_uw_glyph(XCtx *c) {
 			float s = rf(m + (uw_mode == 2 ? 0x14 : 0));
 			if (s >= 0.98f && s <= 1.04f) squeeze_axis(m);
 		}
+		uw_cull_text(n, m);
 	}
 	xrc_cdecl_ret(c);
 }
 /* 008dc10e (in 008dc090, the layout cache: ebx the node): the copy to [esp + 0x240], squeezed when its tree is not */
 void XRC_CC alba_uw_layout(XCtx *c) {
 	u32 m = copy16(c, 0x240);
+	vx_clip();
 	uw_n[4]++;
 	if (uw_on(4) && root_unscaled(c->ebx)) squeeze(m);
 	xrc_cdecl_ret(c);
@@ -268,6 +374,11 @@ static int hud_adj = -1; /* (the HUD Layout: 1 Adjusted -- XRC_UW_HUD=1 -- the m
 static void mm_viewport(XCtx *c, int set) {
 	u32 dev = M32(X2_DEV), a[2], ecx = c->ecx, edx = c->edx, eax = c->eax, w, h;
 	if (!ptr_ok(dev) || !ptr_ok(M32(dev))) return;
+	/* (the viewport set on the device the game's wrapper holds (+8): the wrapper, 00c2ff00, as xrc.cfg patches it, gives
+	 * a 1280 x 720 viewport the whole screen on any other screen size -- the game's 720p-authored passes -- and the
+	 * minimap's is exactly 1280 x 720 on every screen 720 high wider than 16:9 (2560 x 720, 1560 x 720) or 1280 wide
+	 * narrower (1280 x 800): drawn across the whole screen, off its right edge / stretched (2026-12-15)) */
+	if (ptr_ok(M32(dev + 8)) && ptr_ok(M32(M32(dev + 8)))) dev = M32(dev + 8);
 	a[0] = dev;
 	if (set) {
 		a[1] = X2_VP;
@@ -278,6 +389,9 @@ static void mm_viewport(XCtx *c, int set) {
 		if (uw_mode == 1) { u32 nw = (u32)(w * uw_k + 0.5f); M32(X2_VP + 0x18) += hud_adj ? w - nw : (w - nw) / 2u; M32(X2_VP + 0x20) = nw; }
 		else { u32 nh = (u32)(h * uw_ky + 0.5f); if (!hud_adj) M32(X2_VP + 0x1c) += (h - nh) / 2u; M32(X2_VP + 0x24) = nh; }
 		a[1] = X2_VP + 0x18;
+		{ static int lg = -1; static unsigned fr; if (lg < 0) lg = xrc_getenv("XRC_UW_LOG") != 0;
+		  if (lg && fr++ % 600 == 0) xrc_log("xrc: aspect: minimap viewport %u,%u %ux%u -> %u,%u %ux%u (k %.3f, adjusted %d; the GraphicsManager +0x18 %d +0x1c %d)\n", M32(X2_VP), M32(X2_VP + 4), w, h,
+		                                    M32(X2_VP + 0x18), M32(X2_VP + 0x1c), M32(X2_VP + 0x20), M32(X2_VP + 0x24), (double)uw_k, hud_adj, (int)M32(M32(X2_GM) + 0x18), (int)M32(M32(X2_GM) + 0x1c)); }
 		xrc_call_guest(c, M32(M32(dev) + 0xbc), 2, a);
 		mm_vp = 1;
 	} else if (mm_vp) {
@@ -304,13 +418,15 @@ void XRC_CC alba_uw_mmend(XCtx *c) {
 	set(c);
 }
 /* 00c250d9 (in 00c24e20, the full-screen composite: its DrawPrimitiveUP(fan, 2, xyz + tex1, 20, vertices)): the quad
- * in the 16:9 part of the screen (the mod's, unless a 3D inset is up: [050f185c], [0515185c]) */
+ * in the 16:9 part of the screen (the mod's, unless a 3D inset is up: [050f185c], [0515185c]). Not while a Bink movie
+ * is open: the game's letterbox display mode (alba_uw_frame) already boxes the movie to 16:9 -- squeezed here as well,
+ * an ultrawide movie came out 4:3 (2026-12-09: 1440 x 1080 at 2560 x 1080, k applied twice) */
 void XRC_CC alba_uw_fmv(XCtx *c) {
 	u32 a[5], i, v;
 	for (i = 0; i < 5; i++) a[i] = M32(c->esp + 4 + 4 * i);
 	v = a[4];
 	uw_n[6]++;
-	if (uw_on(16) && !M32(0x050f185cu) && !M32(0x0515185cu) && ptr_ok(v) && a[2] == 0x102u && a[3] == 20u)
+	if (uw_on(16) && !xrc_bink_open_n && !M32(0x050f185cu) && !M32(0x0515185cu) && ptr_ok(v) && a[2] == 0x102u && a[3] == 20u)
 		for (i = 0; i < 4; i++) {
 			if (uw_mode == 1) wf(v + 20 * i, rf(v + 20 * i) * uw_k);
 			else wf(v + 20 * i + 4, rf(v + 20 * i + 4) * uw_ky);
@@ -354,11 +470,59 @@ void XRC_CC alba_uw_counter(XCtx *c) {
 	}
 	orig(c);
 }
+/* 008dcd2d (in 008dc090, the layout cache's loop: one quad of a panel -- a list row's bar, a header's rule -- written at
+ * ebx, 6 vertices as 008e6cf0's; the node at [esp + 0x38]): the add it replaced (add dword [esp + 0x3c], 0x18: its flags
+ * unused -- the loop's sub sets them), then the quad cut at the canvas's edge (vx_quad) when its tree is culled */
+void XRC_CC alba_uw_lquad(XCtx *c) {
+	u32 a = c->esp + 4u;
+	M32(a + 0x3c) += 0x18u;
+	if (uw_on(4) && !(uw_off & 64) && ptr_ok(M32(a + 0x38)) && uw_cull_tree(M32(a + 0x38))) vx_quad(c->ebx);
+	xrc_cdecl_ret(c);
+}
+/* 008dfeb0 (thiscall, a panel drawn as 9 pieces -- a list row's bar, a header's rule, a frame: ecx the node, 54 vertices
+ * written to its first argument): its quads cut at the canvas's edge afterwards when its tree is culled (vx_quad) */
+void XRC_CC alba_uw_nine(XCtx *c) {
+	static XFn orig;
+	u32 n = c->ecx, d = M32(c->esp + 4), k;
+	if (!orig) orig = xrc_translation_of(0x008dfeb0u);
+	orig(c);
+	if (uw_on(4) && !(uw_off & 64) && ptr_ok(n) && ptr_ok(d) && d <= 0xfffff000u && uw_cull_tree(n))
+		for (k = 0; k < 9; k++) vx_quad(d + k * 0xc0u);
+}
+/* 00669f60 (thiscall, a scene camera's perspective out: fov, near, far, aspect -- floats through the 4 pointers, the
+ * fov the camera's +0x2a8): wider than 32:9 while the Historia Crux is open, the camera's fov narrowed in place so its
+ * width is 32:9's (2026-12-16: the Crux's room is 3D -- Hor+ showed past its walls at 48:9). In place: the projection is
+ * made from the camera's fields (00669c40 reads them too); the game writes the fov once, as the Crux opens. Put back when
+ * the Crux closes, unless the game has set another meanwhile (hist_fov_back). XRC_UW_OFF bit 128: off */
+static u32 hist_cam;
+static float hist_fov0, hist_fov1; /* (the game's fov, ours) */
+static void hist_fov_back(void) {
+	if (hist_cam && ptr_ok(hist_cam) && rf(hist_cam + 0x2a8) == hist_fov1) wf(hist_cam + 0x2a8, hist_fov0);
+	hist_cam = 0;
+}
+void XRC_CC alba_uw_persp(XCtx *c) {
+	static XFn orig;
+	u32 cam = c->ecx;
+	if (!orig) orig = xrc_translation_of(0x00669f60u);
+	if (hist_on && uw_mode == 1 && uw_on(1) && !(uw_off & 128) && !xrc_bink_open_n && uw_asp > 32.0f / 9.0f + 0.01f && ptr_ok(cam)) {
+		float fov = rf(cam + 0x2a8);
+		if (cam != hist_cam || fov != hist_fov1) { /* (another camera, or the game set it again) */
+			if (cam != hist_cam) hist_fov_back();
+			if (fov >= 0.1f && fov <= 3.0f) {
+				hist_cam = cam; hist_fov0 = fov;
+				hist_fov1 = 2.0f * atanf(tanf(fov * 0.5f) * (32.0f / 9.0f) / uw_asp);
+				wf(cam + 0x2a8, hist_fov1);
+			}
+		}
+	} else if (hist_cam) hist_fov_back();
+	orig(c);
+}
 /* once a frame (ovr_alba.c's frame wait): the display mode letterbox while a movie is open, the cameras' default aspect */
 void alba_uw_frame(void) {
 	u32 gm = M32(X2_GM);
 	int on = uw_on(0);
-	{ static int lg = -1; static unsigned fr; if (lg < 0) lg = xrc_getenv("XRC_UW_LOG") != 0; if (lg && ++fr % 600 == 0) xrc_log("xrc: aspect: hooks: root %u (squeezed %u), sprite %u, glyph %u, layout %u, cursor %u, composite %u, perspective %u (16:9 replaced), counter %u squeezed, perspective calls %u; bink open %d, mode %u\n", uw_n[0], uw_n[1], uw_n[2], uw_n[3], uw_n[4], uw_n[5], uw_n[6], uw_n[7], uw_n[8], uw_n[9], xrc_bink_open_n, gm ? M32(gm + 0x30) : 9u); }
+	{ static unsigned long long last; hist_on = hist_seen != last; last = hist_seen; }
+	{ static int lg = -1; static unsigned fr; if (lg < 0) lg = xrc_getenv("XRC_UW_LOG") != 0; if (lg && ++fr % 600 == 0) xrc_log("xrc: aspect: hooks: root %u (squeezed %u), sprite %u, glyph %u, layout %u, cursor %u, composite %u, perspective %u (16:9 replaced), counter %u squeezed, perspective calls %u, off the canvas %u, cut at its edge %u; bink open %d, mode %u\n", uw_n[0], uw_n[1], uw_n[2], uw_n[3], uw_n[4], uw_n[5], uw_n[6], uw_n[7], uw_n[8], uw_n[9], uw_n[10], uw_n[11], xrc_bink_open_n, gm ? M32(gm + 0x30) : 9u); }
 	M32(X2_ASP16) = f32bits(on && !(uw_off & 1) && !xrc_bink_open_n ? uw_asp : 16.0f / 9.0f);
 	if (on && !(uw_off & 16) && gm) {
 		u32 want = xrc_bink_open_n ? 1u : 0u;

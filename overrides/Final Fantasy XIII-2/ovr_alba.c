@@ -469,6 +469,8 @@ static u32 spd_step(u32 v, u32 speed) {
  * s). With the game's pacer every frame is whole ticks anyway. With XRC_FRAME_LIMIT a frame of 20 ms stepped 1 tick
  * (16.7 ms): the game ran at ~80% speed. Here the rounding's remainder is carried to the next frame -- still whole
  * ticks each (as the engine expects), real time on average. (Once per frame: the same ring entry, the same answer.) */
+extern volatile int xrc_recap_skip_req; /* (Skip Recaps, below) */
+static void cut_recap_skip(XCtx *c);
 static void XRC_CC m_frame_step(XCtx *c) {
 	static XFn orig;
 	static long long carry;
@@ -477,7 +479,26 @@ static void XRC_CC m_frame_step(XCtx *c) {
 	long long dt, units, tick, total, n;
 	float rate, tr;
 	u32 speed = (u32)alba_boost_frame(); /* (the Boosters, once a frame: their keys; F1 the logic's speed -- ovr_alba_boost.c) */
+	if (xrc_recap_skip_req) { u32 e = c->ecx; cut_recap_skip(c); c->ecx = e; } /* (Skip Recaps: before the translation -- guest calls only then) */
 	alba_bus_volumes(c);
+	{ /* XRC_QUICK_ENCOUNT=1 (tools, tests): the game's own debug "Quick Auto Encount" (its debug menu's flag, the field
+	   * manager [02523a8c] +0x1b784): 0060fce0's encounter timer due at once -- a random encounter's monsters (and the
+	   * Mog Clock) spawn as soon as the field allows, again after each one is fought, fled or gone */
+		static int qe = -1;
+		u32 fm;
+		if (qe < 0) { const char *v = xrc_tool_env("XRC_QUICK_ENCOUNT"); qe = v && atoi(v) > 0; if (qe) xrc_log("xrc: XRC_QUICK_ENCOUNT: random encounters at once (the debug flag)\n"); }
+		if (qe && (fm = M32(0x02523a8cu)) >= 0x10000u && fm < 0xfff00000u) M32(fm + 0x1b784u) = 1u;
+		{ /* XRC_ENC_LOG=1 (tools): the encounter state's changes (0060fce0's [[fm+0x1b770]+0x34c]; 4 = the monsters spawned) */
+			static int el = -1; static u32 was = 0xffffffffu;
+			u32 st, e;
+			if (el < 0) el = xrc_tool_env("XRC_ENC_LOG") != 0;
+			if (el && (fm = M32(0x02523a8cu)) >= 0x10000u && fm < 0xfff00000u && (e = M32(fm + 0x1b770u)) >= 0x10000u && e < 0xfff00000u &&
+			    (st = M32(e + 0x34cu)) != was) {
+				xrc_log("xrc: encounter: state %u -> %u at %llu us\n", was, st, (unsigned long long)xrc_now_us());
+				was = st;
+			}
+		}
+	}
 	if (frame_limit <= 0) {
 		if (!orig) orig = xrc_translation_of(0x00c02660u);
 		orig(c);
@@ -514,6 +535,89 @@ static void XRC_CC m_frame_step(XCtx *c) {
 	c->eax = out; /* (returns the pointer: the callers read the step through it) */
 	xrc_stdcall_ret(c, 1);
 }
+/* ---- Lip sync over 60 fps (2026-12-15; FF13's fps_face, 00ba7580 there). The facial animation (the same "white" engine
+ * code as XIII's): 9c08e0 (thiscall (step *), ret 4: per character and update, its lip-sync timeline [+0x198] -- which
+ * goes by dt, the step in 1/30 s frames, 0.5005 at 60 fps -- picks the mouth shape and its transition speed (byte
+ * [+0x10]: 0x33 / 0x19, or 1/key length clamped to 0.2..0.4, x 255); 9c0740 -> 9c1f10 (dt) hands each channel's shape,
+ * weight and speed to its joints: 9c1980 (thiscall (shape, weight, speed, dt, tmax), ret 0x14) -> 9c1710 (thiscall (T *,
+ * R *, S *, float speed, float dt, float tmax), ret 0x18): t [+0x3c] += speed per UPDATE, dt passed but never read.
+ * So at 120 fps a mouth changed shape twice as fast as at 60, at 144 2.4x, at 240 4x -- a transition of 3 frames at 60
+ * (50 ms: speed 0.4) in 25 ms at 120: the mouths snapped between shapes. Measured (XRC_FACE_LOG): the dt handed to
+ * 9c1710 is NOT the frame's step -- 0.5 (1/60 s) at 120 fps too -- so over 60 fps the speed is scaled by 60 / the
+ * rate (alba_rate: the launcher's, which sets the 1/rate logic step): the 60 fps transition times in game time at any
+ * rate (at 60 and 30 nothing changes). The gaze smoothing in 9c08e0 ([+0x130] / [+0x138] = x 0.8 + target [+0x134] /
+ * [+0x13c] x 0.2 an update, copied to [+0x11c] / [+0x120]) gets 0.8 ^ (60 / rate) over 60 too. XRC_FPS_FACE=0: off
+ * (live); XRC_FACE_LOG=1 (tools): the blends' lengths in updates and game ms. */
+static int face_on(void) {
+	static int on = -1;
+	static unsigned g;
+	if (on < 0 || XRC_ENV_CHANGED(g)) { const char *v = xrc_getenv("XRC_FPS_FACE"); on = !(v && *v == '0'); }
+	return on && alba_rate() > 61;
+}
+static void XRC_CC m_face_blend(XCtx *c) {
+	static XFn orig;
+	float speed, dt;
+	if (!orig) orig = xrc_translation_of(0x009c1710u);
+	if (face_on()) {
+		memcpy(&speed, xrc_mem + c->esp + 0x10, 4);
+		memcpy(&dt, xrc_mem + c->esp + 0x14, 4);
+		(void)dt;
+		speed *= 60.0f / (float)alba_rate();
+		memcpy(xrc_mem + c->esp + 0x10, &speed, 4);
+	}
+#ifndef XRC_NO_TOOLS
+	{ /* XRC_FACE_LOG=1 (tools, tests): how long a joint's blend takes from its start (t [+0x3c] back at 0) to its end
+	   * (t at tmax), in updates and in game ms at the rate -- 60 and over 60 fps should match with the fix */
+		static int lg = -1; static u32 jt[256], jn[256]; static double sum_ms, n_done, sum_up; static unsigned calls, last_rep;
+		if (lg < 0) lg = xrc_tool_env("XRC_FACE_LOG") ? atoi(xrc_tool_env("XRC_FACE_LOG")) : 0;
+		if (lg && c->ecx >= 0x10000u) {
+			float t0, t1, tmax, sp, d; u32 jp = c->ecx, h = (jp >> 4) & 255u;
+			memcpy(&t0, xrc_mem + jp + 0x3c, 4);
+			memcpy(&sp, xrc_mem + c->esp + 0x10, 4); memcpy(&d, xrc_mem + c->esp + 0x14, 4); memcpy(&tmax, xrc_mem + c->esp + 0x18, 4);
+			orig(c);
+			memcpy(&t1, xrc_mem + jp + 0x3c, 4);
+			calls++;
+			if (lg > 1 && (calls % 997u) == 1u)
+				xrc_log("xrc: face: joint %08x speed %.4f dt %.4f tmax %.4f t %.4f -> %.4f\n", jp, (double)sp, (double)d, (double)tmax, (double)t0, (double)t1);
+			if (sp > 0.0f && t0 <= 0.0f && t1 > 0.0f) { jt[h] = jp; jn[h] = 1; if (t1 >= tmax) { sum_up += 1; sum_ms += 1000.0 / alba_rate(); n_done++; jn[h] = 0; } }
+			else if (jt[h] == jp && jn[h]) {
+				jn[h]++;
+				if (t1 >= tmax && t0 < tmax) { sum_up += jn[h]; sum_ms += jn[h] * 1000.0 / alba_rate(); n_done++; jn[h] = 0; }
+			}
+			if (calls - last_rep >= 20000u && n_done > 0) {
+				xrc_log("xrc: face: %.0f blends ended: %.1f updates, %.1f game ms each on average (rate %d, the fix %s)\n", n_done, sum_up / n_done, sum_ms / n_done, alba_rate(), face_on() ? "on" : "off");
+				last_rep = calls; sum_ms = sum_up = n_done = 0;
+			}
+			return;
+		}
+	}
+#endif
+	orig(c);
+}
+static void XRC_CC m_face_update(XCtx *c) {
+	static XFn orig;
+	u32 o = c->ecx, sp = M32(c->esp + 4);
+	float g0 = 0, g1 = 0, t0 = 0, t1 = 0, dt = 0;
+	int on = face_on() && o >= 0x10000u && sp >= 0x10000u;
+	if (!orig) orig = xrc_translation_of(0x009c08e0u);
+	if (on) {
+		dt = 60.0f / (float)alba_rate();
+		memcpy(&g0, xrc_mem + o + 0x130, 4); memcpy(&t0, xrc_mem + o + 0x134, 4);
+		memcpy(&g1, xrc_mem + o + 0x138, 4); memcpy(&t1, xrc_mem + o + 0x13c, 4);
+	}
+	orig(c);
+	if (on && dt > 0.0f && dt < 30.0f) { /* (only when it smoothed this update: the values its own x 0.8 + x 0.2 give) */
+		volatile float k8 = 0.8f, k2 = 0.2f;
+		float n0, n1, e0 = t0 * k2 + g0 * k8, e1 = t1 * k2 + g1 * k8;
+		memcpy(&n0, xrc_mem + o + 0x130, 4); memcpy(&n1, xrc_mem + o + 0x138, 4);
+		if (n0 == e0 && n1 == e1) {
+			float a = powf(0.8f, dt);
+			n0 = g0 * a + t0 * (1.0f - a); n1 = g1 * a + t1 * (1.0f - a);
+			memcpy(xrc_mem + o + 0x130, &n0, 4); memcpy(xrc_mem + o + 0x11c, &n0, 4);
+			memcpy(xrc_mem + o + 0x138, &n1, 4); memcpy(xrc_mem + o + 0x120, &n1, 4);
+		}
+	}
+}
 /* c027b0 (thiscall, the pacer): the main thread's frame wait -- c1f2d0 (this), c1af30 (this = 0516b400), c1cd10, then
  * [this + 0x40] = -1 ("waiting"), the idle callback [this + 0x38] (loading work while not released), the wait on the
  * event [this + 0x30], [this + 0x34] = 0. With XRC_FRAME_LIMIT a frame already due is released here, after the idle
@@ -542,13 +646,115 @@ static void XRC_CC m_frame_wait(XCtx *c) {
 	__atomic_store_n((u32 *)(xrc_mem + s + 0x34), 0u, __ATOMIC_RELEASE);
 	xrc_cdecl_ret(c);
 }
+/* ---- Skip Recaps (Alba #24, XRC_SKIP_RECAP=1): "The story so far..." after a load is a cut scene -- a Bink movie
+ * (blanked by hle_bink.c recap_skip) under the narration, which the scheduler blocks skipping for. 947ac0 (cdecl: cmd,
+ * cut scene) runs the cut-scene scheduler's commands (0 PLAY, 1 QUIT, 2 SKIP, 3 END, 8 SKIP BLOCK; posted by 947f40 ..
+ * 948010). hle_bink.c asks (xrc_recap_skip_req) when the recap's movie opens: the cut scene last PLAYed is skipped at the
+ * next frame step, as 947fe0 (thiscall: its Skip) would -- +0xb8 |= 0x100, the SKIP command -- but run at once, past the
+ * narration's block. XRC_CUT_LOG=1 (tools): every command logged */
+volatile int xrc_recap_skip_req;
+static u32 cut_last_play;
+static int cut_log = -1;
+static void XRC_CC m_cut_cmd(XCtx *c) {
+	static XFn orig;
+	u32 cmd = M32(c->esp + 4), obj = M32(c->esp + 8);
+	if (cut_log < 0) { const char *e = xrc_getenv("XRC_CUT_LOG"); cut_log = e && *e == '1'; }
+	if (cut_log) xrc_log("xrc: cut scene %08x: command %u (+0x388 %08x, +0xb8 %08x, +0x378 %08x)\n", obj, cmd, obj ? M32(obj + 0x388) : 0, obj ? M32(obj + 0xb8) : 0, obj ? M32(obj + 0x378) : 0);
+	if (cut_log && cmd == 0 && obj) { /* (its strings: in it, or one pointer away) */
+		u32 k, a, n;
+		char t[64];
+		for (k = 0; k < 0x400; k += 4) {
+			for (int lvl = 0; lvl < 2; lvl++) {
+				a = lvl ? M32(obj + k) : obj + k;
+				if (lvl && (a < 0x10000u || a > 0xfff00000u)) continue;
+				for (n = 0; n < 63 && M8(a + n) >= 0x20 && M8(a + n) < 0x7f; n++) t[n] = (char)M8(a + n);
+				t[n] = 0;
+				if (n >= 5 && !M8(a + n)) xrc_log("xrc:   +%03x%s: %s\n", k, lvl ? " ->" : "", t);
+			}
+		}
+	}
+	if (cmd == 0) {
+		cut_last_play = obj;
+		if (obj && !memcmp(xrc_mem + obj + 0x50u, "ev_comn_35", 10)) { /* (the recap's cut scene: ev_comn_350 -- skipped as it starts, its title card too) */
+			extern unsigned long long xrc_save_load_us; /* (hle_kernel32_io.c: a save's body read) */
+			const char *e = xrc_getenv("XRC_SKIP_RECAP");
+			unsigned long long t = e && *e == '1' ? __atomic_exchange_n(&xrc_save_load_us, 0ull, __ATOMIC_ACQ_REL) : 0; /* (taken: its movie not blanked again by hle_bink.c) */
+			if (t && xrc_now_us() - t < 30000000ull) __atomic_store_n(&xrc_recap_skip_req, 1, __ATOMIC_RELEASE);
+		}
+	}
+	else if ((cmd == 1 || cmd == 3) && obj == cut_last_play) cut_last_play = 0;
+	if (!orig) orig = xrc_translation_of(0x00947ac0u);
+	orig(c);
+}
+/* (Skip Recaps, its title -- Alba #24, 2026-12-13: the player's "the voice over 'FFXIII-2, The Story So Far' with the
+ * subtitle still plays". After a load the event script (the VM at 00a04198; natives called from 00a04348, cdecl, the VM
+ * context their one argument, its stack at +0x958: 8-byte slots, a u16 type then the value) runs
+ *   9f6e40(4000, "sys_prev_ff13")   the narrator's line            -> a handle
+ *   9fb9d0(4000, "$sys_prevff13")   the caption                    -> a handle
+ *   9f0f90("ev_comn_350")           the recap's cut scene loaded    -> a handle
+ *   9f4790(handle)                  polled each frame until the line is over (~4 s): pushes 1 when done
+ * then plays ev_comn_350 (m_cut_cmd skips that). With the option on, right after a load: neither the line nor the
+ * caption starts (each pops its two arguments and pushes handle 0), and the script's next wait on handle 0 is done at
+ * once -- "Game Loaded", then the Historia Crux */
+static int recap_title_skip; /* (1: the line and caption were not started -- the wait for them is done at once) */
+static int recap_live(void) {
+	/* (the option alone, 2026-12-15 -- #24 again: the narration still played for the reporter. It was skipped only within
+	 * 30 s of the save's body read, and that clock runs while "Game Loaded" waits for the player's button and through a
+	 * slow load: past it, the line played. Its key, sys_prev_ff13 / $sys_prevff13, is the after-load recap's alone -- the
+	 * game's text has no other use of it -- so no time window is needed here. The recap's movie keeps its own: m_cut_cmd) */
+	const char *e = xrc_getenv("XRC_SKIP_RECAP");
+	return e && *e == '1';
+}
+static int scr_arg_is(XCtx *c, int slot, const char *s) { /* (the VM stack's slot 0 / 1 a string s) */
+	u32 sp = M32(M32(c->esp + 4) + 0x958), a = M32(sp + 8u * (u32)slot + 4u);
+	return (M32(sp + 8u * (u32)slot) & 0xffffu) == 5u && a > 0x10000u && a < 0xfff00000u && !strcmp((const char *)xrc_mem + a, s);
+}
+static void scr_ret(XCtx *c, int pop, u32 v) { /* (pop slots, push an integer: as the native would) */
+	u32 ctx = M32(c->esp + 4), sp = M32(ctx + 0x958) + 8u * (u32)pop - 8u;
+	M32(ctx + 0x958) = sp;
+	M16(sp) = 1;
+	M32(sp + 4) = v;
+}
+static void XRC_CC m_scr_voice(XCtx *c) {
+	static XFn orig;
+	if (scr_arg_is(c, 1, "sys_prev_ff13") && recap_live()) { xrc_log("xrc: Skip Recaps: its narrated title not played\n"); recap_title_skip = 1; scr_ret(c, 2, 0); xrc_cdecl_ret(c); return; }
+	if (!orig) orig = xrc_translation_of(0x009f6e40u);
+	orig(c);
+}
+static void XRC_CC m_scr_caption(XCtx *c) {
+	static XFn orig;
+	if (scr_arg_is(c, 1, "$sys_prevff13") && recap_live()) { recap_title_skip = 1; scr_ret(c, 2, 0); xrc_cdecl_ret(c); return; }
+	if (!orig) orig = xrc_translation_of(0x009fb9d0u);
+	orig(c);
+}
+static void XRC_CC m_scr_wait(XCtx *c) {
+	static XFn orig;
+	if (recap_title_skip && M32(M32(M32(c->esp + 4) + 0x958) + 4) == 0) { recap_title_skip = 0; scr_ret(c, 1, 1); xrc_cdecl_ret(c); return; }
+	if (!orig) orig = xrc_translation_of(0x009f4790u);
+	orig(c);
+}
+static void cut_recap_skip(XCtx *c) {
+	u32 obj = cut_last_play, args[2];
+	if (!__atomic_exchange_n(&xrc_recap_skip_req, 0, __ATOMIC_ACQ_REL)) return;
+	if (!obj || !M32(obj + 0x378)) { xrc_log("xrc: Skip Recaps: no cut scene playing (the recap's movie only blanked)\n"); return; }
+	xrc_log("xrc: Skip Recaps: the recap's cut scene %08x (%.12s) skipped\n", obj, (const char *)xrc_mem + obj + 0x50u);
+	M32(obj + 0xb8) |= 0x100u;
+	args[0] = 2; args[1] = obj;
+	xrc_call_guest(c, 0x00947ac0u, 2, args);
+}
 void XRC_CC alba_m_gil_set(XCtx *c), alba_m_gil_add(XCtx *c), alba_m_cp_add(XCtx *c), alba_m_cp_add_all(XCtx *c), alba_m_cp_spend(XCtx *c), alba_m_damage(XCtx *c); /* (ovr_alba_boost.c) */
-void XRC_CC alba_uw_root(XCtx *c), alba_uw_sprite(XCtx *c), alba_uw_glyph(XCtx *c), alba_uw_layout(XCtx *c), alba_uw_cursor(XCtx *c), alba_uw_fmv(XCtx *c), alba_uw_proj(XCtx *c), alba_uw_counter(XCtx *c), alba_uw_mmcam(XCtx *c), alba_uw_mmend(XCtx *c); /* (ovr_alba_wide.c) */
+void XRC_CC alba_uw_root(XCtx *c), alba_uw_sprite(XCtx *c), alba_uw_glyph(XCtx *c), alba_uw_layout(XCtx *c), alba_uw_cursor(XCtx *c), alba_uw_fmv(XCtx *c), alba_uw_proj(XCtx *c), alba_uw_counter(XCtx *c), alba_uw_mmcam(XCtx *c), alba_uw_mmend(XCtx *c), alba_uw_lquad(XCtx *c), alba_uw_persp(XCtx *c), alba_uw_nine(XCtx *c); /* (ovr_alba_wide.c) */
 const XrcManual xrc_manual_game[] = {
 	{0x00d4f000u, m_mss_cpu, "MSS CPU features"},
 	{0x00c027f0u, m_pacer_tick, "frame pacer tick (XRC_FRAME_LIMIT)"},
 	{0x00c02660u, m_frame_step, "frame step (XRC_FRAME_LIMIT: remainder carried)"},
 	{0x00c027b0u, m_frame_wait, "frame wait (XRC_FRAME_LIMIT: released at once if due)"},
+	{0x009c1710u, m_face_blend, "a facial joint's blend (over 60 fps: by the step -- lip sync)"},
+	{0x009c08e0u, m_face_update, "a face's lip sync / gaze update (over 60 fps: gaze smoothing by the step)"},
+	{0x00947ac0u, m_cut_cmd, "the cut-scene scheduler's commands (Skip Recaps)"},
+	{0x009f6e40u, m_scr_voice, "event script native: a narrated line (Skip Recaps: the recap's title)"},
+	{0x009fb9d0u, m_scr_caption, "event script native: a caption (Skip Recaps: the recap's title)"},
+	{0x009f4790u, m_scr_wait, "event script native: done yet? (Skip Recaps: the recap's title)"},
 	{0x00987b40u, alba_m_gil_set, "gil set (Boosters: max gil, ovr_alba_boost.c)"},
 	{0x00987b70u, alba_m_gil_add, "gil + delta (Boosters: max gil)"},
 	{0x0098eb60u, alba_m_cp_add, "a character's CP + delta (Boosters: max CP)"},
@@ -563,7 +769,10 @@ const XrcManual xrc_manual_game[] = {
 	{0x00d4e6d0u, alba_uw_fmv, "aspect: the full-screen composite quad (patched 00c250d9)"},
 	{0x00d4e6e0u, alba_uw_mmcam, "aspect: the minimap's viewport (patched 00890d1d)"},
 	{0x00d4e6f0u, alba_uw_mmend, "aspect: the minimap's viewport back (patched 008910a9)"},
+	{0x00d4e700u, alba_uw_lquad, "aspect: a layout panel's quad (patched 008dcd2d)"},
 	{0x00669cd0u, alba_uw_proj, "aspect: a camera's perspective (Hor+ / Vert+)"},
+	{0x008dfeb0u, alba_uw_nine, "aspect: a 9-piece panel's quads (cut at the canvas's edge)"},
+	{0x00669f60u, alba_uw_persp, "aspect: a scene camera's perspective out (the Historia Crux at > 32:9)"},
 	{0x008c19c0u, alba_uw_counter, "aspect: a counter widget's matrix"},
 };
 const unsigned xrc_manual_game_n = sizeof xrc_manual_game / sizeof xrc_manual_game[0];

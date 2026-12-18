@@ -178,7 +178,6 @@ load_pe :: proc(d: []u8) -> bool {
 }
 
 // a segment / section into exe.secs (non-PE: a file span past its size reads as zeros, as the loader maps it)
-@(private = "file")
 add_sec :: proc(secs: ^[dynamic]Pe_Sec, base, vsize, raw, rsize: u32, x, w: bool) {
 	chars := u32(Sec_Read)
 	if x {chars |= Sec_Exec}
@@ -187,7 +186,6 @@ add_sec :: proc(secs: ^[dynamic]Pe_Sec, base, vsize, raw, rsize: u32, x, w: bool
 	if w {append(&exe.writable, [2]u32{base & ~u32(PAGE - 1), (base + vsize + PAGE - 1) & ~u32(PAGE - 1)})}
 }
 
-@(private = "file")
 finish_secs :: proc(secs: [dynamic]Pe_Sec) {
 	exe.secs = secs[:]
 	exe.lo = M32
@@ -214,7 +212,6 @@ code_range :: proc(lo, hi: u32) {
 	exe.text_hi = max(exe.text_hi, hi)
 }
 
-@(private = "file")
 cstr :: proc(d: []u8, o: int) -> string {
 	if o < 0 || o >= len(d) {return ""}
 	e := o

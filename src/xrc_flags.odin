@@ -76,7 +76,7 @@ x_fl_shadow :: proc(xl: ^Xlat, has_cf: bool) -> string {
 x_fl_to_plan :: proc(e: string) -> string {
 	r := e
 	for w in ([?][2]string{{"cc_fa", "p_fa"}, {"cc_fb", "p_fb"}, {"cc_op", "p_op"}, {"cc_sz", "p_sz"}, {"cc_a", "p_a"}, {"cc_b", "p_b"}, {"cc_r", "p_r"}, {", cf,", ", p_cf,"}}) {
-		r, _ = strings.replace_all(r, w[0], w[1], context.temp_allocator)
+		r, _ = x_replace_all(r, w[0], w[1], context.temp_allocator)
 	}
 	return r
 }

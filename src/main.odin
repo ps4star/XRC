@@ -3,7 +3,7 @@ package xrc
 // xrc: a static recompiler from 32-bit x86 executables (PE, ELF, Mach-O, raw images) to C. See README.md for everything it does and every option.
 //
 //   xrc --exe FILE [--raw ADDR | --base ADDR] [--override NAME | --data DIR] (--all | --list FILE) [--out DIR] [--report FILE] [--table FILE]
-//       [--matched FILE] [--llvm]
+//       [--matched FILE]
 //
 // main.odin reads the options that say where things are (--exe, --raw, --override, --data) and hands the rest to cmd_xrc
 // (xrc.odin), which does the work.
@@ -21,6 +21,8 @@ usage :: proc() {
   --exe FILE        the 32-bit x86 executable to translate: a PE (.exe, .dll), an ELF (Linux, BSD), a Mach-O
                     (macOS, also the i386 slice of a fat file), or a flat image with --raw. xrc reads it as it is on
                     disk (a packed or encrypted one must be unpacked first)
+  --isa NAME        the guest's instruction set: x86 (i386) or ppc (PowerPC: the Xbox 360's Xenon, big-endian
+                    PowerPC ELF). Default: from the file (an XEX2, a PowerPC PE or ELF is ppc)
   --raw ADDR        --exe is a flat image: all of it code and data, loaded at ADDR (hex), its entry point ADDR
   --base ADDR       where a PIE or shared object (ELF, linked at 0) is placed: its addresses + ADDR (hex; default
                     56555000, where Linux puts a 32-bit PIE). The runtime loads it there too
@@ -36,7 +38,6 @@ usage :: proc() {
   --report FILE     a TSV of every function: address, status, instruction count, why it was not translated
   --table FILE      the dispatch table (xrc_table.c): every translation and override by guest address
   --matched FILE    functions (hex addresses) replaced by other code: reached only through the dispatcher
-  --llvm            also write page_XXXX.ll: the functions the LLVM IR backend can do, in IR (experimental)
   -h, --help        this
 
 Environment variables (XRC_INLINE, XRC_DEVIRT, XRC_TIME, ...): see README.md.`)
@@ -50,7 +51,7 @@ exe_dir :: proc() -> string {
 
 main :: proc() {
 	args := os.args[1:]
-	override_name, data_dir := "", ""
+	override_name, data_dir, isa_name := "", "", ""
 	rest := make([dynamic]string)
 	need :: proc(args: []string, i: int) {
 		if i + 1 < len(args) {return}
@@ -77,6 +78,10 @@ main :: proc() {
 			v, ok := hex_u32(args[i])
 			if !ok {fmt.eprintf("xrc: --base needs a hex address, not %s\n", args[i]); os.exit(2)}
 			BASE, BASE_SET = v, true
+		case "--isa":
+			need(args, i)
+			i += 1
+			isa_name = args[i]
 		case "--raw":
 			need(args, i)
 			i += 1
@@ -110,5 +115,14 @@ main :: proc() {
 		if data_dir == "" {data_dir, _ = filepath.join({OVERRIDE_DIR, "data"})}
 	}
 	DATA_DIR = data_dir
+	// the guest's instruction set: --isa, else the file's own header (isa.odin)
+	if isa_name != "" {
+		v, ok := isa_parse(isa_name)
+		if !ok {fmt.eprintf("xrc: --isa %s: x86 or ppc\n", isa_name); os.exit(2)}
+		x_isa = v
+	} else if EXE_PATH != "" {
+		if d, ok := read_file(EXE_PATH); ok {x_isa = isa_detect(d); delete(d)}
+	}
+	if x_isa == .PPC {os.exit(cmd_xrc_ppc(rest[:]))}
 	os.exit(cmd_xrc(rest[:]))
 }

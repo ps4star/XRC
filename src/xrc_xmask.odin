@@ -107,6 +107,7 @@ x_xm_scan :: proc(xl: ^Xlat, body: string) {
 			// X[k] / XI[k]
 			if body[q + 1] == '[' && q + 3 < len(body) && body[q + 2] >= '0' && body[q + 2] <= '7' && body[q + 3] == ']' {named |= 1 << (body[q + 2] - '0')}
 			if body[q + 1] == 'I' && q + 4 < len(body) && body[q + 2] == '[' && body[q + 3] >= '0' && body[q + 3] <= '7' && body[q + 4] == ']' {named |= 1 << (body[q + 3] - '0')}
+			if body[q + 1] != 'C' {continue} // (every name below starts XC)
 			for d in X_XM_DISPATCH {
 				if !strings.has_prefix(body[q:], d) {continue}
 				// (XRC_XMASK_ABI: a computed target's call moves nothing, so it adds nothing to the caller's mask)
@@ -165,12 +166,12 @@ x_xm_close :: proc(recs: []X_Fn_Rec) {
 // a page held back for the masks (x_page_job with x_xm_on): XRC_XM_<addr> -> its mask, then written as usual
 x_page_xm_flush :: proc(i: int) {
 	j := &x_jobs[i]
-	pg := strings.builder_make()
+	pg := strings.builder_make(0, len(j.text) + len(j.text) / 32 + 64)
 	t := j.text
 	from := 0
 	P :: "XRC_XM_"
 	for {
-		k := strings.index(t[from:], P)
+		k := x_index(t[from:], P)
 		if k < 0 {break}
 		k += from
 		strings.write_string(&pg, t[from:k])

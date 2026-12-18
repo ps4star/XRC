@@ -1,0 +1,29 @@
+# the function map's sizes that end before the function does: Ghidra split off the code after a try block (behind its
+# Catch funclet) as a function of its own -- dropped from the map, the parent's size up to that code's end
+007564c0 312
+00768fd0 396
+# (and the same after an early return: the code after a ret, reached by a jump from before it)
+005cd800 143
+00632c20 103
+00651280 2267
+0080f140 82
+008c4c50 171
+008c4d00 186
+0094c120 448
+0096c0d0 353
+00ae3760 156
+00c62ff0 128
+00c6f2b0 201
+009b1e70 257
+00b1f9c0 148
+# (2026-12-01 audit: XRC_STACK_AUDIT + switch tables read as tail jumps -- a switch's cases past the map size, or a
+# case / later part listed as a function; 00736260's crashed entering gameplay: "call to 00000000")
+0072da00 384
+00736260 176
+00c1ee20 856
+00651280 6546
+009fe160 316
+00bac230 188
+# (2026-12-02 end-game save load crash "call to 00000000" from 005b5050: 005de2c0 (stack-aligned frame, so the audit could
+# not follow esp) switches through 005e0ca8 to cases up to 005e0c75 -- the map cut it at 388 bytes)
+005de2c0 10728

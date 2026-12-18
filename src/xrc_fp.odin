@@ -94,7 +94,7 @@ x87_load_named :: proc() {
 		case n == "__cintrindisp1" || n == "__ctrandisp1": x87_named[a] = {1, 1, true, false, false}
 		case n == "__CIpow" || n == "__CIatan2" || n == "__CIfmod": x87_named[a] = {2, 1, true, false, false}
 		case strings.has_prefix(n, "__CI"): x87_named[a] = {1, 1, true, false, false}
-		case strings.contains(n, "ftol"): x87_named[a] = {1, 0, true, false, false}
+		case x_contains(n, "ftol"): x87_named[a] = {1, 0, true, false, false}
 		}
 	}
 }
@@ -818,9 +818,9 @@ sse_lanes :: proc(xl: ^Xlat, ops: []x86.Operand, ea: string, bytes, lanes: int, 
 	sb := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(&sb, "    {{ X128 _d = X[%d], _r = X[%d]; %s", d, d, src)
 	for i in 0 ..< lanes {
-		e, _ := strings.replace_all(tmpl, "$a", fmt.tprintf("_d.%s[%d]", st_, i), context.temp_allocator)
-		e, _ = strings.replace_all(e, "$b", fmt.tprintf("_s.%s[%d]", st_, i), context.temp_allocator)
-		e, _ = strings.replace_all(e, "$i", fmt.tprintf("%d", i), context.temp_allocator)
+		e, _ := x_replace_all(tmpl, "$a", fmt.tprintf("_d.%s[%d]", st_, i), context.temp_allocator)
+		e, _ = x_replace_all(e, "$b", fmt.tprintf("_s.%s[%d]", st_, i), context.temp_allocator)
+		e, _ = x_replace_all(e, "$i", fmt.tprintf("%d", i), context.temp_allocator)
 		fmt.sbprintf(&sb, " _r.%s[%d] = %s;", rt, i, e)
 	}
 	fmt.sbprintf(&sb, " X[%d] = _r; }}", d)
@@ -892,6 +892,10 @@ sse_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins, ops: []x86.Operand, ea: string, have_e
 	// string movsd/cmpsd share mnemonics with the SSE2 ones
 	sse2_sd := ins.opc == 0x0f
 	xl_x :: proc(xl: ^Xlat) {xl.uses_x = true}
+	// the 66 0F integer ops on xmm registers: one xrc.h xvi_* helper each (x_ivec_on)
+	if x_ivec_on && ins.p66 && ins.opc == 0x0f && n == 2 && is_x(ops[0]) && (is_x(ops[1]) || ops[1].kind == .MEMORY) {
+		if fn, ok := simd_int_vec_fn(ins.opc2); ok {xl_x(xl); return sse_vec(xl, ops, ea, fn)}
+	}
 
 	#partial switch m {
 	case .PREFETCHT0, .PREFETCHT1, .PREFETCHT2, .PREFETCHNTA, .SFENCE, .LFENCE, .MFENCE:
@@ -907,20 +911,38 @@ sse_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins, ops: []x86.Operand, ea: string, have_e
 			if dbl {
 				pf(xl, "    X[%d].q[0] = M64(%s); X[%d].q[1] = 0;", xn(ops[0]), ea, xn(ops[0]))
 			} else {
-				pf(xl, "    X[%d].u[0] = M32(%s); X[%d].u[1] = 0; X[%d].q[1] = 0;", xn(ops[0]), ea, xn(ops[0]), xn(ops[0]))
+				if v, okv := x_val(xl, ops[1], ea, have_ea); x_fwd_sse && okv && ops[1].size == 4 { // (XRC_FWD_SSE: a forwarded frame slot's value, if planned)
+					pf(xl, "    X[%d].u[0] = %s; X[%d].u[1] = 0; X[%d].q[1] = 0;", xn(ops[0]), v, xn(ops[0]), xn(ops[0]))
+				} else {
+					pf(xl, "    X[%d].u[0] = M32(%s); X[%d].u[1] = 0; X[%d].q[1] = 0;", xn(ops[0]), ea, xn(ops[0]), xn(ops[0]))
+				}
 			}
 		} else if ops[0].kind == .MEMORY && is_x(ops[1]) {
-			pf(xl, dbl ? "    M64(%s) = X[%d].q[0];" : "    M32(%s) = X[%d].u[0];", ea, xn(ops[1]))
+			if !dbl && x_fwd_sse && ops[0].size == 4 {
+				pf(xl, "    %s", x_store(ops[0], fmt.tprintf("X[%d].u[0]", xn(ops[1])), ea))
+			} else {
+				pf(xl, dbl ? "    M64(%s) = X[%d].q[0];" : "    M32(%s) = X[%d].u[0];", ea, xn(ops[1]))
+			}
 		} else {return false}
 		return true
 	case .MOVAPS, .MOVUPS, .MOVAPD, .MOVUPD, .MOVDQA, .MOVDQU, .MOVNTPS, .MOVNTPD, .MOVNTDQ, .LDDQU:
 		xl_x(xl)
+		if is_x(ops[0]) && ops[1].kind == .MEMORY && x_fwd_ld_name != "" && ops[1].size == 16 { // (XRC_FWD_VEC: the slot's X128 local)
+			if x_fwd_verify {
+				pf(xl, "    XLD(X[%d], %s);", xn(ops[0]), ea)
+				for q in 0 ..< 4 {pf(xl, " (void)XRC_FWDV(%s.u[%d], X[%d].u[%d], 0x%xu);", x_fwd_ld_name, q, xn(ops[0]), q, x_fwd_ld_addr)}
+			} else {
+				pf(xl, "    X[%d] = %s;", xn(ops[0]), x_fwd_ld_name)
+			}
+			return true
+		}
 		if is_x(ops[0]) && is_x(ops[1]) {
 			pf(xl, "    X[%d] = X[%d];", xn(ops[0]), xn(ops[1]))
 		} else if is_x(ops[0]) && ops[1].kind == .MEMORY {
 			pf(xl, "    XLD(X[%d], %s);", xn(ops[0]), ea)
 		} else if ops[0].kind == .MEMORY && is_x(ops[1]) {
 			pf(xl, "    XST(%s, X[%d]);", ea, xn(ops[1]))
+			if x_fwd_st_name != "" && ops[0].size == 16 {pf(xl, " %s = X[%d];", x_fwd_st_name, xn(ops[1]))}
 		} else {return false}
 		return true
 	case .MOVLPS, .MOVLPD, .MOVHPS, .MOVHPD:
@@ -965,6 +987,11 @@ sse_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins, ops: []x86.Operand, ea: string, have_e
 		xl_x(xl)
 		if !is_x(ops[1]) {return false}
 		s := xn(ops[1])
+		if x_ivec_on { // (xrc.h: the host's movemask)
+			fn := m == .MOVMSKPS ? "xvi_movmskps" : m == .MOVMSKPD ? "xvi_movmskpd" : "xvi_pmovmskb"
+			pf(xl, "    %s", x_reg_write(ops[0].reg, fmt.tprintf("%s(X[%d])", fn, s)))
+			return true
+		}
 		sb := strings.builder_make(context.temp_allocator)
 		#partial switch m {
 		case .MOVMSKPS: for i in 0 ..< 4 {fmt.sbprintf(&sb, "%s((X[%d].u[%d] >> 31) << %d)", i > 0 ? " | " : "", s, i, i)}
@@ -1083,12 +1110,14 @@ sse_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins, ops: []x86.Operand, ea: string, have_e
 	case .PSHUFD:
 		xl_x(xl)
 		k := u32(imm)
+		if x_ivec_on {if ok := sse_imm_macro(xl, ops, ea, "XVI_PSHUFD", k & 0xff); ok {return true}}
 		return sse_shuffle(xl, ops, ea, 16, {
 			fmt.tprintf("u[0] = _s.u[%d]", k & 3), fmt.tprintf("u[1] = _s.u[%d]", (k >> 2) & 3),
 			fmt.tprintf("u[2] = _s.u[%d]", (k >> 4) & 3), fmt.tprintf("u[3] = _s.u[%d]", (k >> 6) & 3)})
 	case .PSHUFLW, .PSHUFHW:
 		xl_x(xl)
 		k := u32(imm)
+		if x_ivec_on {if ok := sse_imm_macro(xl, ops, ea, m == .PSHUFHW ? "XVI_PSHUFHW" : "XVI_PSHUFLW", k & 0xff); ok {return true}}
 		b := m == .PSHUFHW ? 4 : 0
 		as := make([dynamic]string, context.temp_allocator)
 		append(&as, m == .PSHUFHW ? "q[0] = _s.q[0]" : "q[1] = _s.q[1]")
@@ -1150,6 +1179,24 @@ sse_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins, ops: []x86.Operand, ea: string, have_e
 	case .PSLLD, .PSRLD, .PSRAD, .PSLLQ, .PSRLQ, .PSLLW, .PSRLW, .PSRAW:
 		xl_x(xl)
 		if !is_x(ops[0]) {return false}
+		if x_ivec_on { // (xrc.h xvi_*: by a register / memory count, or xvi_*i by an immediate)
+			fn := ""
+			#partial switch m {
+			case .PSLLD: fn = "xvi_pslld"
+			case .PSRLD: fn = "xvi_psrld"
+			case .PSRAD: fn = "xvi_psrad"
+			case .PSLLQ: fn = "xvi_psllq"
+			case .PSRLQ: fn = "xvi_psrlq"
+			case .PSLLW: fn = "xvi_psllw"
+			case .PSRLW: fn = "xvi_psrlw"
+			case .PSRAW: fn = "xvi_psraw"
+			}
+			if ops[1].kind == .IMMEDIATE {
+				pf(xl, "    X[%d] = %si(X[%d], %du);", xn(ops[0]), fn, xn(ops[0]), u32(u8(ops[1].immediate)))
+				return true
+			}
+			if is_x(ops[1]) || ops[1].kind == .MEMORY {return sse_vec(xl, ops, ea, fn)}
+		}
 		cnt := ""
 		if ops[1].kind == .IMMEDIATE {
 			cnt = fmt.tprintf("%du", u32(u8(ops[1].immediate)))
@@ -1183,9 +1230,107 @@ sse_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins, ops: []x86.Operand, ea: string, have_e
 		if as, ok := simd_int_assigns(ins.opc2, 16); ok {xl_x(xl); return sse_shuffle(xl, ops, ea, 16, as[:])}
 	}
 	if n >= 2 {
+		if x_ivec_on && (m == .PSHUFB || m == .PMADDUBSW) && n == 2 && is_x(ops[0]) {xl_x(xl); return sse_vec(xl, ops, ea, m == .PSHUFB ? "xvi_pshufb" : "xvi_pmaddubsw")}
 		if as, ok := simd_ssse3_assigns(m, 16); ok {xl_x(xl); return sse_shuffle(xl, ops, ea, 16, as[:])}
 	}
 	return false
+}
+
+// X[d] = MACRO(<16-byte source>, k): the xrc.h shuffles by a literal imm8 (XVI_PSHUFD ...), which read only the source
+@(private = "file")
+sse_imm_macro :: proc(xl: ^Xlat, ops: []x86.Operand, ea: string, mac: string, k: u32) -> bool {
+	if len(ops) < 2 || !is_x(ops[0]) {return false}
+	if is_x(ops[1]) {
+		pf(xl, "    X[%d] = %s(X[%d], 0x%x);", xn(ops[0]), mac, xn(ops[1]), k)
+		return true
+	}
+	src, ok := sse_src(ops[1], ea, 16)
+	if !ok {return false}
+	pf(xl, "    {{ %s X[%d] = %s(_s, 0x%x); }}", src, xn(ops[0]), mac, k)
+	return true
+}
+
+// the xrc.h helper (xvi_*) of a 66 0F integer op on xmm registers, by its second opcode byte; ok=false: not one (left to
+// the lane code below). Each helper is the instruction's exact result (xrc.h: the SSE2 intrinsic, or the lane code)
+simd_int_vec_fn :: proc(opc2: u8) -> (string, bool) {
+	switch opc2 {
+	case 0x60: return "xvi_punpcklbw", true
+	case 0x61: return "xvi_punpcklwd", true
+	case 0x62: return "xvi_punpckldq", true
+	case 0x63: return "xvi_packsswb", true
+	case 0x64: return "xvi_pcmpgtb", true
+	case 0x65: return "xvi_pcmpgtw", true
+	case 0x66: return "xvi_pcmpgtd", true
+	case 0x67: return "xvi_packuswb", true
+	case 0x68: return "xvi_punpckhbw", true
+	case 0x69: return "xvi_punpckhwd", true
+	case 0x6a: return "xvi_punpckhdq", true
+	case 0x6b: return "xvi_packssdw", true
+	case 0x6c: return "xvi_punpcklqdq", true
+	case 0x6d: return "xvi_punpckhqdq", true
+	case 0x74: return "xvi_pcmpeqb", true
+	case 0x75: return "xvi_pcmpeqw", true
+	case 0x76: return "xvi_pcmpeqd", true
+	case 0xd1: return "xvi_psrlw", true
+	case 0xd2: return "xvi_psrld", true
+	case 0xd3: return "xvi_psrlq", true
+	case 0xd4: return "xvi_paddq", true
+	case 0xd5: return "xvi_pmullw", true
+	case 0xd8: return "xvi_psubusb", true
+	case 0xd9: return "xvi_psubusw", true
+	case 0xda: return "xvi_pminub", true
+	case 0xdb: return "xvi_pand", true
+	case 0xdc: return "xvi_paddusb", true
+	case 0xdd: return "xvi_paddusw", true
+	case 0xde: return "xvi_pmaxub", true
+	case 0xdf: return "xvi_pandn", true
+	case 0xe0: return "xvi_pavgb", true
+	case 0xe1: return "xvi_psraw", true
+	case 0xe2: return "xvi_psrad", true
+	case 0xe3: return "xvi_pavgw", true
+	case 0xe4: return "xvi_pmulhuw", true
+	case 0xe5: return "xvi_pmulhw", true
+	case 0xe8: return "xvi_psubsb", true
+	case 0xe9: return "xvi_psubsw", true
+	case 0xea: return "xvi_pminsw", true
+	case 0xeb: return "xvi_por", true
+	case 0xec: return "xvi_paddsb", true
+	case 0xed: return "xvi_paddsw", true
+	case 0xee: return "xvi_pmaxsw", true
+	case 0xef: return "xvi_pxor", true
+	case 0xf1: return "xvi_psllw", true
+	case 0xf2: return "xvi_pslld", true
+	case 0xf3: return "xvi_psllq", true
+	case 0xf4: return "xvi_pmuludq", true
+	case 0xf5: return "xvi_pmaddwd", true
+	case 0xf6: return "xvi_psadbw", true
+	case 0xf8: return "xvi_psubb", true
+	case 0xf9: return "xvi_psubw", true
+	case 0xfa: return "xvi_psubd", true
+	case 0xfb: return "xvi_psubq", true
+	case 0xfc: return "xvi_paddb", true
+	case 0xfd: return "xvi_paddw", true
+	case 0xfe: return "xvi_paddd", true
+	}
+	return "", false
+}
+
+// the xrc.h helper of an immediate shift on an xmm register (66 0F 71 / 72 / 73, group g): byteshift for the
+// whole-register psrldq / pslldq (macros taking a literal)
+simd_shift_imm_vec_fn :: proc(opc2: u8, g: u8) -> (fn: string, byteshift: bool, ok: bool) {
+	switch {
+	case opc2 == 0x71 && g == 2: return "xvi_psrlwi", false, true
+	case opc2 == 0x71 && g == 4: return "xvi_psrawi", false, true
+	case opc2 == 0x71 && g == 6: return "xvi_psllwi", false, true
+	case opc2 == 0x72 && g == 2: return "xvi_psrldi", false, true
+	case opc2 == 0x72 && g == 4: return "xvi_psradi", false, true
+	case opc2 == 0x72 && g == 6: return "xvi_pslldi", false, true
+	case opc2 == 0x73 && g == 2: return "xvi_psrlqi", false, true
+	case opc2 == 0x73 && g == 6: return "xvi_psllqi", false, true
+	case opc2 == 0x73 && g == 3: return "XVI_PSRLDQ", true, true
+	case opc2 == 0x73 && g == 7: return "XVI_PSLLDQ", true, true
+	}
+	return "", false, false
 }
 
 // ---- the 0F-map integer SIMD ops, one table for the SSE2 (66 0F xx, xmm: 16 bytes) and MMX (0F xx, mm: 8 bytes)
@@ -1199,8 +1344,8 @@ simd_int_assigns :: proc(opc2: u8, bytes: int) -> (as: [dynamic]string, ok: bool
 	add :: proc(as: ^[dynamic]string, f: string, args: ..any) {append(as, fmt.tprintf(f, ..args))}
 	lanes :: proc(as: ^[dynamic]string, n: int, view, tmpl: string) {
 		for i in 0 ..< n {
-			e, _ := strings.replace_all(tmpl, "$a", fmt.tprintf("_d.%s[%d]", view, i), context.temp_allocator)
-			e, _ = strings.replace_all(e, "$b", fmt.tprintf("_s.%s[%d]", view, i), context.temp_allocator)
+			e, _ := x_replace_all(tmpl, "$a", fmt.tprintf("_d.%s[%d]", view, i), context.temp_allocator)
+			e, _ = x_replace_all(e, "$b", fmt.tprintf("_s.%s[%d]", view, i), context.temp_allocator)
 			append(as, fmt.tprintf("%s[%d] = %s", view, i, e))
 		}
 	}

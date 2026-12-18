@@ -72,7 +72,11 @@ Xlat :: struct {
 	uses_ic:   bool,
 	uses_icfl: bool,
 	uses_ix:   bool, // an inlined SSE body (XRC_IXOUT_ / XRC_IXIN_)
+	uses_ixv:  bool, // an inlined SSE body passed the caller's xmm registers directly (XRC_XV0..7: x_ixpass_on)
 	inl_site:  bool,
+	fwd:       Fwd_Plan, // (xrc_fwd.odin: XRC_FWD / XRC_DSE / XRC_FRAME_BASE)
+	fwd_on:    bool,
+	fwd_decl:  string,
 	n_inlined: int,
 	n_devirt:  int,
 }
@@ -224,6 +228,7 @@ x_abi_scan :: proc(a: u32, size: u32) -> (f: X_Abi_Fn) {
 	if !leaves {f.own = 0xf; clear(&f.calls)}
 	return
 }
+
 // the leaf functions (x_abi_scan: they call nothing, jump nowhere else): a direct call to one needs no preemption
 // check (x_call_nopre) -- it runs a bounded time, unless it loops without calls, which it would anyway
 x_leaf: map[u32]bool
@@ -406,6 +411,11 @@ x_val :: proc(xl: ^Xlat, op: x86.Operand, ea: string, have_ea: bool) -> (string,
 		return x_hexu(u32(u32(i32(op.immediate)))), true
 	case .MEMORY:
 		if !have_ea {return "", false}
+		if x_fwd_ld_name != "" && op.size == 4 { // (xrc_fwd.odin: the slot's value, already in a local)
+			if x_fwd_verify {return fmt.tprintf("XRC_FWDV(%s, M32(%s), 0x%xu)", x_fwd_ld_name, ea, x_fwd_ld_addr), true}
+			return x_fwd_ld_name, true
+		}
+		if x_fwd_ls_name != "" && op.size == 4 {return fmt.tprintf("(%s = M32(%s))", x_fwd_ls_name, ea), true} // (XRC_FWD_LDGEN)
 		return fmt.tprintf("%s(%s)", msz(op.size), ea), true
 	}
 	return "", false
@@ -416,7 +426,9 @@ x_val :: proc(xl: ^Xlat, op: x86.Operand, ea: string, have_ea: bool) -> (string,
 x_store :: proc(op: x86.Operand, v: string, ea: string) -> string {
 	#partial switch op.kind {
 	case .REGISTER: return x_reg_write(op.reg, v)
-	case .MEMORY:   return fmt.tprintf("%s(%s) = (%s);", msz(op.size), ea, v)
+	case .MEMORY:
+		if x_fwd_st_name != "" && op.size == 4 {return fmt.tprintf("M32(%s) = (%s = (%s));", ea, x_fwd_st_name, v)}
+		return fmt.tprintf("%s(%s) = (%s);", msz(op.size), ea, v)
 	}
 	return "/*store?*/;"
 }
@@ -663,7 +675,16 @@ x_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins) {
 		ea = "_ea"
 		have_ea = true
 		mm := ops[mem_i].mem
-		if r, d, flat := x_flat_addr(mm); flat {
+		if x_fb_expr != "" { // (XRC_FRAME_BASE: xrc_fwd.odin)
+			flat_start = len(xl.b.buf)
+			if x_fb_verify {
+				old := ""
+				if r, d, flat := x_flat_addr(mm); flat {old = fmt.tprintf(d < 0 ? "(XEA_T)(%s) - 0x%xu" : "(XEA_T)(%s) + 0x%xu", r, d < 0 ? u32(-d) : u32(d))} else {old = fmt.tprintf("(XEA_T)(u32)(%s)", a)}
+				pf(xl, "    { XEA_T _ea = XRC_FBV(%s, %s, 0x%xu);", x_fb_expr, old, ins.addr)
+			} else {
+				pf(xl, "    { XEA_T _ea = %s;", x_fb_expr)
+			}
+		} else if r, d, flat := x_flat_addr(mm); flat {
 			flat_start = len(xl.b.buf)
 			pf(xl, d < 0 ? "    { XEA_T _ea = (XEA_T)(%s) - 0x%xu;" : "    { XEA_T _ea = (XEA_T)(%s) + 0x%xu;", r, d < 0 ? u32(-d) : u32(d))
 		} else {
@@ -732,6 +753,14 @@ x_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins) {
 		case 0xfe: e = lanes("+")
 		case 0xfa: e = lanes("-")
 		case:
+			// with x_ivec_on: the xmm form's xrc.h helper on the zero-extended registers, the low quadword the result --
+			// every op but the packs and the high unpacks (their 64-bit lanes are laid out differently)
+			if x_ivec_on && ins.opc2 != 0x63 && ins.opc2 != 0x67 && ins.opc2 != 0x6b && (ins.opc2 < 0x68 || ins.opc2 > 0x6a) {
+				if fn, ok := simd_int_vec_fn(ins.opc2); ok {
+					pf(xl, "    {{ X128 _d, _s; _d.q[0] = x_mm[%d]; _d.q[1] = 0; _s.q[0] = %s; _s.q[1] = 0; x_mm[%d] = %s(_d, _s).q[0]; }}", ins.xr, src, ins.xr, fn)
+					return
+				}
+			}
 			// the rest: lane by lane in the low half of an X128 (the SSE2 form's lane code, simd_int_assigns)
 			as, ok := simd_int_assigns(ins.opc2, 8)
 			if !ok {fail(xl, "mmx op"); return}
@@ -745,6 +774,20 @@ x_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins) {
 		pf(xl, "    { u64 _a = x_mm[%d], _b = %s; x_mm[%d] = %s; }", ins.xr, src, ins.xr, e)
 		return
 	case .SHIFT_IMM:
+		if x_ivec_on { // (one xrc.h helper, the host's instruction on x86; mm: the xmm helper's low quadword)
+			if fn, byteshift, ok := simd_shift_imm_vec_fn(ins.opc2, ins.xr); ok && !ins.p66 && !byteshift {
+				xl.uses_mm = true
+				pf(xl, "    {{ X128 _d; _d.q[0] = x_mm[%d]; _d.q[1] = 0; x_mm[%d] = %s(_d, %du).q[0]; }}", ins.xrm, ins.xrm, fn, u32(u8(ins.ximm)))
+				return
+			}
+		}
+		if ins.p66 && x_ivec_on {
+			if fn, byteshift, ok := simd_shift_imm_vec_fn(ins.opc2, ins.xr); ok {
+				xl.uses_x = true
+				if byteshift {pf(xl, "    X[%d] = %s(X[%d], %d);", ins.xrm, fn, ins.xrm, u32(u8(ins.ximm)))} else {pf(xl, "    X[%d] = %s(X[%d], %du);", ins.xrm, fn, ins.xrm, u32(u8(ins.ximm)))}
+				return
+			}
+		}
 		as, ok := simd_shift_imm_assigns(ins.opc2, ins.xr, u32(ins.ximm), ins.p66 ? 16 : 8)
 		if !ok {fail(xl, "psxx imm"); return}
 		sb := strings.builder_make(context.temp_allocator)
@@ -806,7 +849,7 @@ x_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins) {
 			st := x_fl_stores(xl, fmt.tprintf("cc_op = %s; cc_sz = %d; cc_a = _a; cc_b = _b; cc_r = _r;", cc, sz))
 			if st != "" {pf(xl, "      %s", st)}
 			if nd & FL_C != 0 && sets_cf != "" {
-				s, _ := strings.replace_all(sets_cf, "cc_sz", fmt.tprintf("%d", sz), context.temp_allocator)
+				s, _ := x_replace_all(sets_cf, "cc_sz", fmt.tprintf("%d", sz), context.temp_allocator)
 				pf(xl, "      %s", s)
 			}
 			if !writes && nd & (FL_FULL | FL_R) == 0 {pf(xl, "      (void)_r;")}
@@ -867,14 +910,26 @@ x_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins) {
 			v = vv
 		}
 		// the value is read before esp moves (push esp pushes the old esp)
-		if strings.contains(v, "r_esp") {
+		if x_contains(v, "r_esp") {
 			pf(xl, "    {{ u32 _pv = (%s); r_esp -= %d; %s(r_esp) = _pv; }}", v, w, w == 2 ? "MX16" : "MX32")
 		} else {
-			pf(xl, "    r_esp -= %d; %s(r_esp) = (%s);", w, w == 2 ? "MX16" : "MX32", v)
+			if x_fwd_st_name != "" && w == 4 { // (XRC_FWD_PP)
+				pf(xl, "    r_esp -= 4; MX32(r_esp) = (%s = (%s));", x_fwd_st_name, v)
+			} else {
+				pf(xl, "    r_esp -= %d; %s(r_esp) = (%s);", w, w == 2 ? "MX16" : "MX32", v)
+			}
 		}
 	case .POP:
 		w := ins.p66 ? 2 : 4
-		pf(xl, "    { u32 _v = %s(r_esp); r_esp += %d; %s }", w == 2 ? "MX16" : "MX32", w, x_store(ops[0], "_v", ea))
+		if x_fwd_ld_name != "" && w == 4 { // (XRC_FWD_PP: the pushed value, from its local)
+			if x_fwd_verify {
+				pf(xl, "    { u32 _v = XRC_FWDV(%s, MX32(r_esp), 0x%xu); r_esp += 4; %s }", x_fwd_ld_name, x_fwd_ld_addr, x_store(ops[0], "_v", ea))
+			} else {
+				pf(xl, "    { u32 _v = %s; r_esp += 4; %s }", x_fwd_ld_name, x_store(ops[0], "_v", ea))
+			}
+		} else {
+			pf(xl, "    { u32 _v = %s(r_esp); r_esp += %d; %s }", w == 2 ? "MX16" : "MX32", w, x_store(ops[0], "_v", ea))
+		}
 	case .ADD: alu(xl, ins, ops[:], ea, have_ea, "CC_ADD", "_a + _b", true, "cf = xcf_add(cc_sz, _a, _r);")
 	case .SUB: alu(xl, ins, ops[:], ea, have_ea, "CC_SUB", "_a - _b", true, "cf = xcf_sub(cc_sz, _a, _b);")
 	case .CMP: alu(xl, ins, ops[:], ea, have_ea, "CC_SUB", "_a - _b", false, "cf = xcf_sub(cc_sz, _a, _b);")
@@ -1210,7 +1265,7 @@ x_rep :: proc(xl: ^Xlat, ins: ^Rx_Ins, kind: string, sz: u8) {
 		// when the destination starts inside the source just after it (then copying forwards element by element repeats
 		// the first ones: the loop); stos: memset when the value is one byte repeated, else a forward loop the C compiler
 		// can turn into wide stores. ecx * size over 2 GB: the loop.
-		if x_copy_on() && !ir_mode && (kind == "movs" || kind == "stos") {
+		if x_copy_on() && (kind == "movs" || kind == "stos") {
 			fast := ""
 			if kind == "movs" {
 				fast = fmt.tprintf("if (XRC_UNL((u32)(r_edi - r_esi) - 1u < _n - 1u)) goto L_%08x; __builtin_memmove(XM + (u32)r_edi, XM + (u32)r_esi, _n); r_esi += _n;", ins.addr + 1)
@@ -1264,9 +1319,16 @@ X_Inline :: struct {
 	uses_f:   bool,
 	uses_ffl: bool,
 	direct:   []u32, // the functions it calls directly (declared before its callers)
+	decl:     string, // XRC_INL_FWD: its XRC_FWD locals and x_e0, declared at the top of its block
 }
 x_inline: map[u32]X_Inline
 x_inline_off := false // (planning: the candidates translated without inlining in them -- one level only)
+// XRC_IXPASS (default on; =0 off, 2026-12-11): an inlined SSE body that calls nothing and whose returns are not checked
+// gets the caller's xmm registers straight from its locals and gives them back the same way (XI[k] = XRC_XVk ...
+// XRC_XVk = XI[k]; XRC_XVk: X[k] where the caller keeps k in a local, else c->x[k]) -- not through XCtx (the caller's
+// all stored to c->x, the body's loaded from it, and back: stores clang cannot drop, as guest memory might alias XCtx).
+// Exact at every sync point: c->x is only read after the caller's own XRC_XOUT_ (calls, returns, other inline sites).
+x_ixpass_on := true
 
 // ---- speculative devirtualization (x_devirt_load) ----
 // An indirect call (a virtual method, a function pointer) goes through the call site's inline cache: an indirect C call
@@ -1361,6 +1423,7 @@ x_inline_rename :: proc(t: string) -> string {
 
 x_inline_plan :: proc(addrs: []u32, funcs: map[u32]u32) {
 	x_inline = make(map[u32]X_Inline)
+	x_fwd_init() // (x_inl_fwd: read here, before the candidates are translated -- on several threads)
 	if os.get_env("XRC_INLINE", context.temp_allocator) == "0" || x_fl_verify() {return}
 	maxn := 24
 	if v := os.get_env("XRC_INLINE_MAX", context.temp_allocator); v != "" {maxn, _ = strconv.parse_int(v)}
@@ -1373,9 +1436,17 @@ x_inline_plan :: proc(addrs: []u32, funcs: map[u32]u32) {
 		fmt.printf("xrc: inlining only the %d functions of %s\n", len(hot), hf)
 	}
 	// a hot tier: the functions a call profile found called most (data\inline_hot.txt beside xrc.exe or
-	// XRC_INLINE_HOTLIST=FILE, an address per line) inlined up to XRC_INLINE_HOTMAX instructions (default 64)
+	// XRC_INLINE_HOTLIST=FILE, an address per line) inlined up to XRC_INLINE_HOTMAX instructions (default 96 since 2026-12-17; 64 before)
+	// XRC_INLINE_LEAFMAX=N (from xrc_opt1209 item 13; default 0 = off -- it was 40 on 2026-12-11..12): a leaf -- no call in it -- of
+	// up to N instructions too. With XRC_SYNC_INL its site no longer costs full syncs around it (xrc_sync.odin): micro A/B
+	// (tools/xmb, xg_si1 vs xg_si1L) 0 mismatches over 98 functions, call-weighted -6.4%; whole game (XRC_BENCH battle,
+	// 3 rounds) -4.9 / -4.8 / +2.6% main thread. Without SYNC_INL it had been +1.0% (the syncs around it full).
+	// 2026-12-12: back to 0 (off) by default -- shipped in WhiteRecomp v0.0.38 / AlbaRecomp v18 with SYNC_INL, players then
+	// reported missing characters / model parts; the pre-12-11 codegen until it is proven in game (XRC_INLINE_LEAFMAX=40)
+	x_ipl_leafmax = 0
+	if v := os.get_env("XRC_INLINE_LEAFMAX", context.temp_allocator); v != "" {x_ipl_leafmax, _ = strconv.parse_int(v)}
 	hotl := make(map[u32]bool)
-	hotmax := 64
+	hotmax := 96 // (2026-12-17: was 64. xmb r_hm96: 3 timed, 0 bad, call-weighted -22% (00d1d610 80->60 cycles, 3.6M calls); XRC_BENCH bat 5x5 interleaved: medians 4.69 vs 4.80 ms, paired diffs mixed sign = noise)
 	if v := os.get_env("XRC_INLINE_HOTMAX", context.temp_allocator); v != "" {hotmax, _ = strconv.parse_int(v)}
 	{
 		hf := os.get_env("XRC_INLINE_HOTLIST", context.temp_allocator)
@@ -1422,37 +1493,42 @@ X_INLINE_BAD :: [?]string{"XRC_FRET", "XFCOMI", "x_fa", "x_fret", "p_op", "XRC_T
 X_Inline_Out :: struct {ok, calls: bool, il: X_Inline}
 x_ipl_cands: []u32
 x_ipl_out: []X_Inline_Out
-x_ipl_maxn, x_ipl_hotmax: int
+x_ipl_maxn, x_ipl_hotmax, x_ipl_leafmax: int
 x_ipl_hotl: map[u32]bool
 x_ipl_why: u32
 
 x_inline_one :: proc(idx: int) {
 	a := x_ipl_cands[idx]
-	maxn, hotmax, why := x_ipl_maxn, x_ipl_hotmax, x_ipl_why
+	maxn, hotmax, why, leafmax := x_ipl_maxn, x_ipl_hotmax, x_ipl_why, x_ipl_leafmax
 	hotl := &x_ipl_hotl
 	BAD :: X_INLINE_BAD
 	{
 		// (the instruction count first, from the decoder alone: translating one too long to qualify is wasted -- most are)
 		if a != why {
 			pre, pbad := rx_function(a, funcs[a], context.temp_allocator)
-			limit := a in hotl ? max(maxn, hotmax) : maxn
+			limit := a in hotl ? max(maxn, hotmax) : max(maxn, leafmax)
 			np := len(pre)
 			free_all(context.temp_allocator)
 			if pbad == 0 && np > limit {return}
 		}
-		xl := x_translate(a, funcs[a])
+		xl := x_translate(a, funcs[a], nofwd = !x_inl_fwd) // (XRC_FWD locals in an inline body only with XRC_INL_FWD: declared in its block)
 		ok := xl.ok && (xl.nins <= maxn || (a in hotl && xl.nins <= hotmax)) && !xl.uses_fp && !xl.uses_mm && !xl.fret
 		body := strings.to_string(xl.b)
-		if ok {for w in BAD {if strings.contains(body, w) {ok = false; break}}}
-		calls := strings.contains(body, "XCALL")
-		if ok && !strings.contains(body, "XRC_RETURN(") {ok = false} // (it never returns: nothing to gain)
+		if ok {for w in BAD {if x_contains(body, w) {ok = false; break}}}
+		if !ok && leafmax > 0 && xl.ok && xl.nins <= leafmax && !xl.uses_fp && !xl.uses_mm && !xl.fret && !x_contains(body, "XCALL") {
+			ok = true
+			for w in BAD {if x_contains(body, w) {ok = false; break}}
+		}
+		calls := x_contains(body, "XCALL")
+		if ok && !x_contains(body, "XRC_RETURN(") {ok = false} // (it never returns: nothing to gain)
 		if a == why {
 			bw := ""
-			for w in BAD {if strings.contains(body, w) {bw = w}}
+			for w in BAD {if x_contains(body, w) {bw = w}}
 			fmt.printf("xrc: inline %08x: ok %v nins %d fp %v mm %v fret %v x %v calls %v bad %q -> %v\n", a, xl.ok, xl.nins, xl.uses_fp, xl.uses_mm, xl.fret, xl.uses_x, calls, bw, ok)
 		}
 		if ok {
 			il := X_Inline{nins = xl.nins, uses_x = xl.uses_x, uses_f = xl.uses_f, uses_ffl = xl.uses_ffl}
+			if xl.fwd_decl != "" {il.decl = strings.clone(xl.fwd_decl)}
 			t := x_inline_rename(body)
 			if xl.uses_x { // X[k] -> XI[k], and which k
 				bx := strings.builder_make()
@@ -1481,11 +1557,11 @@ x_inline_one :: proc(idx: int) {
 					bl := strings.builder_make()
 					rest := t
 					for line in strings.split_lines_iterator(&rest) {
-						if strings.contains(line, "XCALL") {
-							l1, _ := strings.replace_all(line, "XCALLRDK(", "XCRDK_(")
-							l2, _ := strings.replace_all(l1, "XCALLDK(", "XCDK_(")
-							l2, _ = strings.replace_all(l2, "XCALLD(", "XCD_(")
-							l2, _ = strings.replace_all(l2, "XCALL(", "XC_(")
+						if x_contains(line, "XCALL") {
+							l1, _ := x_replace_all(line, "XCALLRDK(", "XCRDK_(")
+							l2, _ := x_replace_all(l1, "XCALLDK(", "XCDK_(")
+							l2, _ = x_replace_all(l2, "XCALLD(", "XCD_(")
+							l2, _ = x_replace_all(l2, "XCALL(", "XC_(")
 							fmt.sbprintf(&bl, "    {{%s\n%s\n   %s }}\n", strings.to_string(sv), l2, strings.to_string(ld))
 						} else {
 							strings.write_string(&bl, line)
@@ -1493,7 +1569,7 @@ x_inline_one :: proc(idx: int) {
 						}
 					}
 					t = strings.to_string(bl)
-					if strings.contains(t, "XCALL") {ok = false} // (another call macro: not handled)
+					if x_contains(t, "XCALL") {ok = false} // (another call macro: not handled)
 				}
 			}
 			if ok {
@@ -1516,10 +1592,22 @@ x_inline_site :: proc(xl: ^Xlat, ins: ^Rx_Ins, target: u32, il: X_Inline, alt :=
 	ra := ins.addr + ins.len
 	pf(xl, "    /* inlined %08x */", target)
 	pf(xl, "    {{ r_esp -= 4; MX32(r_esp) = 0x%xu;", ra)
+	if il.decl != "" {strings.write_string(&xl.b, il.decl)} // (XRC_INL_FWD: r_esp is the callee's entry esp here -- x_e0)
 	// (SSE: the callee's xmm registers its own locals XI, from XCtx as at a call -- the caller's own ones there first,
 	// XRC_IXOUT_ -- and back at its returns, then the caller's again, XRC_IXIN_: x_append_function defines those)
 	xst := ""
-	if il.uses_x {
+	if il.uses_x && x_ixpass_on && x_ret_nocheck && x_balanced(target) && !x_contains(il.body, "XCDK_") && !x_contains(il.body, "XCD_") && !x_contains(il.body, "XC_(") && !x_contains(il.body, "XCALL") {
+		xl.uses_ixv = true
+		ld := strings.builder_make(context.temp_allocator)
+		st := strings.builder_make(context.temp_allocator)
+		for k in 0 ..< 8 {
+			if il.xmask & (1 << u8(k)) == 0 {continue}
+			fmt.sbprintf(&ld, " XI[%d] = XRC_XV%d;", k, k)
+			fmt.sbprintf(&st, " XRC_XV%d = XI[%d];", k, k)
+		}
+		pf(xl, "    X128 XI[8];%s", strings.to_string(ld))
+		xst = fmt.tprintf("{{%s ", strings.to_string(st))
+	} else if il.uses_x {
 		xl.uses_ix = true
 		ld := strings.builder_make(context.temp_allocator)
 		st := strings.builder_make(context.temp_allocator)
@@ -1655,6 +1743,7 @@ x_call :: proc(xl: ^Xlat, ins: ^Rx_Ins, ops: []x86.Operand, ea: string, have_ea:
 // call its own caller's (x_ip_) -- so the guest stack holds real return addresses, which the runtime's tools walk
 // (the frame-pointer chain: stack dumps, the profiler's callers) instead of recording every call
 // the callee-saved registers a direct call to a reloads from XCtx (XCALLDK's mask: bit 0 ebx, 1 esi, 2 edi, 3 ebp)
+
 x_abi_reload :: proc(a: u32) -> int {
 	k, ok := x_abi_keep[a]
 	return ok ? int(~k & 0xf) : 0xf
@@ -1848,13 +1937,27 @@ x_spin_plan :: proc(xl: ^Xlat, ins: []Rx_Ins) {
 	}
 }
 
-x_translate :: proc(a: u32, size: u32, exclude: map[i32]bool = nil, nofl := false) -> Xlat {
+// XRC_TIME: x_translate's phases summed over every call and thread (x_tph_add; printed after the translation)
+X_TPH_NAMES :: [?]string{"decode", "labels + tables", "x87 solve", "flag plan", "(unused)", "emit", "sync plan (output)", "flag-plan retries", "sync scan", "sync edges", "sync dataflow"}
+x_tph: [len(X_TPH_NAMES)]i64
+x_tph_on: bool
+@(thread_local) x_tph_t: time.Tick
+x_tph_add :: #force_inline proc(k: int) {
+	if !x_tph_on {return}
+	now := time.tick_now()
+	intrinsics.atomic_add(&x_tph[k], i64(time.tick_diff(x_tph_t, now)))
+	x_tph_t = now
+}
+
+x_translate :: proc(a: u32, size: u32, exclude: map[i32]bool = nil, nofl := false, nofwd := false) -> Xlat {
+	if x_tph_on {x_tph_t = time.tick_now()}
 	xl := Xlat{addr = a, size = size, ok = true, labels = make(map[u32]bool)}
 	xl.dabi = x_dabi_ok(a)
 	xl.tables = make(map[u32][dynamic]u32, context.temp_allocator)
 	xl.btables = make(map[u32]bool, context.temp_allocator)
 	strings.builder_init(&xl.b)
 	ins, bad := rx_function(a, size, context.temp_allocator)
+	x_tph_add(0)
 	if bad != 0 {
 		xl.ok = false
 		bb := exe_read(bad, 6)
@@ -1888,9 +1991,11 @@ x_translate :: proc(a: u32, size: u32, exclude: map[i32]bool = nil, nofl := fals
 	}
 	// x87 stack depths (static), float arguments/results of calls, and whether we return a float
 	// (marked busy like x87_effect does: its own recursive calls are then decided by this flow)
+	x_tph_add(1)
 	x87_busy[a] = true
 	fl := x87_solve(ins[:], a, size, 0)
 	delete_key(&x87_busy, a)
+	x_tph_add(2)
 	if !fl.ok {
 		xl.ok = false
 		xl.reason = fl.reason
@@ -1903,6 +2008,8 @@ x_translate :: proc(a: u32, size: u32, exclude: map[i32]bool = nil, nofl := fals
 	if xl.fret || fl.fmax > 0 {xl.uses_fp = true}
 	decoded := body // (the same set: every decoded address)
 	if !nofl && !x_fl_disabled() {x_fl_plan(&xl, ins[:], a)}
+	if !nofwd {if pl, okp := x_fwd_plan(&xl, ins[:], a, size); okp {xl.fwd, xl.fwd_on = pl, true}}
+	x_tph_add(3)
 	prev_end: u32 = 0
 	// the instructions are in address order: a chunk below the entry (a shared tail the function jumps back to, as
 	// the CRT's strchr has) comes first, so execution must start with a jump to the entry
@@ -1936,12 +2043,27 @@ x_translate :: proc(a: u32, size: u32, exclude: map[i32]bool = nil, nofl := fals
 		x_bad_reg = false
 		start := len(xl.b.buf)
 		xl.inl_site = false
+		x_fwd_ld_name, x_fwd_st_name, x_fwd_ls_name, x_fb_expr = "", "", "", ""
+		if xl.fwd_on && len(xl.fwd.ld) > 0 {
+			if s := xl.fwd.ld[k]; s >= 0 {x_fwd_ld_name, x_fwd_ld_addr = xl.fwd.names[s], i.addr}
+			if s := xl.fwd.st[k]; s >= 0 {x_fwd_st_name = xl.fwd.names[s]}
+			if len(xl.fwd.ls) > 0 {if s := xl.fwd.ls[k]; s >= 0 {x_fwd_ls_name = xl.fwd.names[s]}}
+		}
+		if xl.fwd_on && x_fb_on && len(xl.fwd.base) > 0 {
+			if bp := xl.fwd.base[k]; bp.b != 2 {
+				x_fb_expr = fmt.tprintf(bp.o < 0 ? "%s - 0x%xu" : "%s + 0x%xu", bp.b == 0 ? "x_e0" : "x_ea1", bp.o < 0 ? u32(-bp.o) : u32(bp.o))
+			}
+		}
 		if cn := x_copy_run(&xl, ins[:], k); cn > 0 {
 			x_copy_emit(&xl, ins[:], k, cn)
 			copy_skip = 2 * cn - 1
+		} else if xl.fwd_on && len(xl.fwd.dse) > 0 && xl.fwd.dse[k] {
+			pf(&xl, "    /* dead store (XRC_DSE) */")
 		} else {
 			x_emit(&xl, &i)
 		}
+		if xl.fwd_on && x_fb_on && xl.fwd.ea1_used && len(xl.fwd.align_at) > 0 && xl.fwd.align_at[k] {pf(&xl, "    x_ea1 = r_esp;")}
+		x_fwd_ld_name, x_fwd_st_name, x_fwd_ls_name, x_fb_expr = "", "", "", ""
 		if x_bad_reg && xl.ok {fail(&xl, "register")}
 		if xl.fl_on && x_fl_verify() && xl.fl_cls[k].known && !xl.fl_cls[k].setter && xl.fl_cls[k].cc < 0 {
 			pf(&xl, "    p_op = cc_op; p_sz = cc_sz; p_a = cc_a; p_b = cc_b; p_r = cc_r; p_cf = cf;")
@@ -1960,14 +2082,24 @@ x_translate :: proc(a: u32, size: u32, exclude: map[i32]bool = nil, nofl := fals
 		}
 		append(&spans, [2]int{span0, len(xl.b.buf)})
 	}
+	x_tph_add(5)
 	if xl.ok && xl.fl_bad {
 		strings.builder_destroy(&xl.b)
 		delete(xl.labels)
 		delete(xl.direct)
-		return x_translate(a, size, exclude, true)
+		x_tph_add(7)
+		return x_translate(a, size, exclude, true, nofwd)
+	}
+	if xl.ok && xl.fwd_on {
+		d := len(xl.fwd.used) > 0 ? x_fwd_decl(&xl.fwd) : ""
+		if x_fb_on && xl.fwd.e0_used {d = fmt.tprintf("%s    XEA_T x_e0 = r_esp;\n", d)}
+		if x_fb_on && xl.fwd.ea1_used {d = fmt.tprintf("%s    XEA_T x_ea1 = 0;\n", d)}
+		if d != "" {xl.fwd_decl = strings.clone(d)}
 	}
 	// (not in an inlining candidate: its body runs on its callers' locals, whose syncs are theirs)
+	x_tph_add(5)
 	if xl.ok && !x_inline_off && len(spans) == len(ins) {x_sync_plan(&xl, ins[:], spans[:], a)}
+	x_tph_add(6)
 	return xl
 }
 
@@ -1994,12 +2126,14 @@ cmd_xrc :: proc(args: []string) -> int {
 		case "--report": i += 1; report = args[i]
 		case "--table": i += 1; table = args[i]
 		case "--matched": i += 1; matched = args[i]
-		case "--llvm": ir_mode = true // (xrc_ir.odin: the functions it can do as page_XXXX.ll, the rest C)
 		case: fmt.eprintf("xrc: unknown option %s (xrc --help)\n", args[i]); return 2
 		}
 	}
 	// XRC_TIME=1: how long each phase took (stderr)
 	x_timing := os.get_env("XRC_TIME", context.temp_allocator) != ""
+	x_tph_on = x_timing
+	t_start := time.tick_now()
+	x_prof_start()
 	t_last := time.tick_now()
 	lap :: proc(on: bool, last: ^time.Tick, what: string) {
 		if !on {return}
@@ -2009,9 +2143,11 @@ cmd_xrc :: proc(args: []string) -> int {
 	}
 	if EXE_PATH == "" {fmt.eprintln("xrc: --exe FILE is required"); return 2}
 	if !load_exe(EXE_PATH) {return 2}
+	lap(x_timing, &t_last, "load exe")
 	if !apply_patches() {return 2}
+	lap(x_timing, &t_last, "patches")
 	if !load_tables() {return 2}
-	lap(x_timing, &t_last, "load exe + tables")
+	lap(x_timing, &t_last, "tables")
 	addrs := make([dynamic]u32)
 	if all {
 		extra := x_discover_entries()
@@ -2072,27 +2208,24 @@ cmd_xrc :: proc(args: []string) -> int {
 	// (every function's x87 effect first, in address order: the threads after it only read them)
 	x87_precompute()
 	x_sync_init()
-	x_flat_on = !ir_mode && os.get_env("XRC_FLAT_EA", context.temp_allocator) != "0"
-	x_dabi_on = !ir_mode && os.get_env("XRC_DIRECT_ABI", context.temp_allocator) != "0"
-	x_rdata_on = !ir_mode && os.get_env("XRC_RDATA_FOLD", context.temp_allocator) != "0"
+	x_optnone_init()
+	x_flat_on = os.get_env("XRC_FLAT_EA", context.temp_allocator) != "0"
+	x_dabi_on = os.get_env("XRC_DIRECT_ABI", context.temp_allocator) != "0"
+	x_ivec_on = os.get_env("XRC_IVEC", context.temp_allocator) == "1" // (2026-12-12: off by default, as XRC_SYNC_INL)
+	x_ixpass_on = os.get_env("XRC_IXPASS", context.temp_allocator) == "1" // (2026-12-12: off by default, as XRC_SYNC_INL)
+	x_rdata_on = os.get_env("XRC_RDATA_FOLD", context.temp_allocator) != "0"
 	_, _, _ = x_fl_disabled(), x_fl_verify(), x_fl_debug()
 	lap(x_timing, &t_last, "x87 effects")
 	if all {x_inline_plan(addrs[:], funcs); x_devirt_load()}
 	lap(x_timing, &t_last, "inlining plan")
 	n_inl_sites, n_dv_sites := 0, 0
 	t_flush: time.Duration
-	irm: Ir_Mod
-	irm.decls = make(map[string]bool)
-	irm.copies = make(map[u32]bool)
-	ir_funcs = funcs
-	irm.defs = make(map[string]bool)
-	ir_reasons = make(map[string]int)
 	pg := strings.builder_make()
 	cur_page: u32 = 0xffffffff
 	n_pages, n_written := 0, 0
 	if out != "" {os.make_directory(out); x_pages_load(out)}
-	x_xm_init(ir_mode)
-	if !ir_mode {
+	x_xm_init(false)
+	{
 		// a page at a time on every core (x_par_run: XRC_THREADS), each page's functions in address order into its file;
 		// the report, the table and the manifest are put together here in address order (the output of one thread)
 		tp := time.tick_now()
@@ -2116,6 +2249,20 @@ cmd_xrc :: proc(args: []string) -> int {
 		if out != "" {x_layout_clean(out, len(hot_pages))}
 		x_jobs, x_job_out = jobs[:], out
 		x_par_run(len(jobs), x_page_job)
+		if x_timing {
+			// (XRC_TIME: the slowest pages -- the parallel translation's tail)
+			ord := make([]int, len(jobs), context.temp_allocator)
+			for k in 0 ..< len(jobs) {ord[k] = k}
+			slice.sort_by(ord, proc(x, y: int) -> bool {return x_jobs[x].dur > x_jobs[y].dur})
+			tot: time.Duration
+			for &j in jobs {tot += j.dur}
+			fmt.eprintf("xrc time: pages: %.2f s of work in all (%d pages); slowest:", time.duration_seconds(tot), len(jobs))
+			for k in 0 ..< min(6, len(ord)) {j := &jobs[ord[k]]; fmt.eprintf(" %04x %.2f (#%d)", j.page, time.duration_seconds(j.dur), ord[k])}
+			fmt.eprintln()
+			fmt.eprintf("xrc time: x_translate phases (all threads, s):")
+			for nm, k in X_TPH_NAMES {fmt.eprintf(" %s %.2f;", nm, f64(x_tph[k]) / 1e9)}
+			fmt.eprintln()
+		}
 		// (the records in address order again: the report, the table and the dispatcher's search need it)
 		all_recs := make([dynamic]X_Fn_Rec, 0, len(addrs))
 		for &j in jobs {for r in j.recs {append(&all_recs, r)}}
@@ -2157,47 +2304,11 @@ cmd_xrc :: proc(args: []string) -> int {
 		t_flush = x_flush_time
 		_ = tp
 	}
-	for a in addrs {
-		if !ir_mode {break}
-		if out != "" && a >> 16 != cur_page {
-			if cur_page != 0xffffffff {
-				n_pages += 1
-				tf := time.tick_now()
-				if x_flush_page(out, cur_page, &pg) {n_written += 1}
-				ir_flush_page(out, cur_page, &irm)
-				t_flush += time.tick_since(tf)
-			}
-			cur_page = a >> 16
-		}
-		xl := x_translate(a, funcs[a])
-		if xl.ok {
-			n_ok += 1
-			n_inl_sites += xl.n_inlined
-			n_dv_sites += xl.n_devirt
-			if out != "" && !(ir_mode && ir_try(&irm, &xl, a, funcs[a])) {x_append_function(&pg, &xl)}
-			fmt.sbprintf(&rpt, "%08x\tok\t%d\t\n", a, xl.nins)
-			append(&ok_list, a)
-		} else if k, okk := covered[a]; okk {
-			if k == "manual" {n_manual += 1} else {n_unreach += 1}
-			fmt.sbprintf(&rpt, "%08x\t%s\t%d\t%s\n", a, k, xl.nins, xl.reason)
-			append(&ovr_list, Ovr{a, strings.clone(xl.reason)})
-		} else {
-			n_bad += 1
-			reasons[strings.clone(xl.reason)] += 1
-			fmt.sbprintf(&rpt, "%08x\toverride\t%d\t%s\n", a, xl.nins, xl.reason)
-			append(&ovr_list, Ovr{a, strings.clone(xl.reason)})
-		}
-		strings.builder_destroy(&xl.b)
-		delete(xl.labels)
-		delete(xl.direct)
-		free_all(context.temp_allocator)
-	}
 	if out != "" && (cur_page != 0xffffffff || n_pages > 0) {
 		tf := time.tick_now()
 		if cur_page != 0xffffffff {
 			n_pages += 1
 			if x_flush_page(out, cur_page, &pg) {n_written += 1}
-			ir_flush_page(out, cur_page, &irm)
 		}
 		x_pages_save()
 		t_flush += time.tick_since(tf)
@@ -2205,7 +2316,6 @@ cmd_xrc :: proc(args: []string) -> int {
 		if x_sync_sites > 0 {
 			fmt.printf("xrc: register syncs trimmed at %d calls / returns: %d of %d stores, %d of %d loads left out\n", x_sync_sites, x_sync_st_saved, x_sync_st_all, x_sync_ld_saved, x_sync_ld_all)
 		}
-		if ir_mode {ir_report()}
 		if !override_copy(out) {return 2}
 	}
 	if x_timing {
@@ -2232,7 +2342,7 @@ cmd_xrc :: proc(args: []string) -> int {
 		for a in ok_list {fmt.sbprintf(&tb, "\t{{0x%08xu, xf_%08x}},\n", a, a)}
 		fmt.sbprintf(&tb, "}};\nconst unsigned xrc_nfns = %d;\n\nconst XrcOverride xrc_overrides[] = {{\n", len(ok_list))
 		for o in ovr_list {
-			why, _ := strings.replace_all(o.why, "\"", "'")
+			why, _ := x_replace_all(o.why, "\"", "'")
 			fmt.sbprintf(&tb, "\t{{0x%08xu, \"%s\"}},\n", o.a, why)
 		}
 		if len(ovr_list) == 0 {fmt.sbprintf(&tb, "\t{{0, \"\"}},\n")}
@@ -2241,6 +2351,8 @@ cmd_xrc :: proc(args: []string) -> int {
 		_ = os.write_entire_file(table, transmute([]u8)strings.to_string(tb))
 	}
 	lap(x_timing, &t_last, "report + table")
+	if x_timing {fmt.eprintf("xrc time: %-26s %8.2f s (%d threads)\n", "in all", time.duration_seconds(time.tick_since(t_start)), x_par_threads())}
+	x_prof_report()
 	Kv :: struct {k: string, v: int}
 	kv := make([dynamic]Kv)
 	for k, v in reasons {append(&kv, Kv{k, v})}
@@ -2420,15 +2532,27 @@ x_append_function :: proc(sb: ^strings.Builder, xl: ^Xlat) {
 		}
 	}
 	if xl.uses_ix {strings.write_string(sb, xl.uses_x ? "#define XRC_IXOUT_ XRC_XOUT_\n#define XRC_IXIN_ XRC_XIN_\n" : "#define XRC_IXOUT_\n#define XRC_IXIN_\n")}
+	if xl.uses_ixv { // (x_ixpass_on: where each xmm register is -- the caller's local, or XCtx)
+		xn: [8]bool
+		if xl.uses_x {
+			for q := 0; q + 4 <= len(xbody); q += 1 {
+				if xbody[q] == 'X' && xbody[q + 1] == '[' && xbody[q + 2] >= '0' && xbody[q + 2] <= '7' && xbody[q + 3] == ']' {xn[xbody[q + 2] - '0'] = true}
+			}
+		}
+		for k in 0 ..< 8 {fmt.sbprintf(sb, xn[k] ? "#define XRC_XV%d X[%d]\n" : "#define XRC_XV%d c->x[%d]\n", k, k)}
+	}
 	if xl.dabi {
 		// (x_dabi_on: the body as xd_, the wrapper the dispatcher and indirect calls run)
 		fmt.sbprintf(sb, "void XRC_CC xf_%08x(XCtx *c) XRC_DWRAP(%08x, 0x%xu)\n", xl.addr, xl.addr, u32(x_stk_n[xl.addr]))
+		if x_optnone(xl) {strings.write_string(sb, X_OPTNONE_ATTR)}
 		fmt.sbprintf(sb, "u32 XRC_CC xd_%08x(XCtx *c, XEA_T e, u32 x_c, u32 x_d) {{\n", xl.addr)
 	} else {
+		if x_optnone(xl) {strings.write_string(sb, X_OPTNONE_ATTR)}
 		fmt.sbprintf(sb, "void XRC_CC xf_%08x(XCtx *c) {{\n", xl.addr)
 	}
 	fmt.sbprintf(sb, xl.dabi ? "    u32 r_eax = c->eax, r_ecx = x_c, r_edx = x_d, r_ebx = c->ebx;\n" : "    u32 r_eax = c->eax, r_ecx = c->ecx, r_edx = c->edx, r_ebx = c->ebx;\n")
 	fmt.sbprintf(sb, xl.dabi ? "    XEA_T r_esp = e, r_ebp = c->ebp; u32 r_esi = c->esi, r_edi = c->edi;\n" : "    XEA_T r_esp = c->esp, r_ebp = c->ebp; u32 r_esi = c->esi, r_edi = c->edi;\n")
+	if xl.fwd_decl != "" {strings.write_string(sb, xl.fwd_decl)}
 	if xl.uses_f {
 		fmt.sbprintf(sb, "    u32 cc_a = 0, cc_b = 0, cc_r = 0, cf = 0; u8 cc_op = 0, cc_sz = 4;\n")
 		if xl.fl_on && x_fl_verify() {fmt.sbprintf(sb, "    u32 p_a = 0, p_b = 0, p_r = 0, p_cf = 0; u8 p_op = 0, p_sz = 4;\n")}
@@ -2449,7 +2573,7 @@ x_append_function :: proc(sb: ^strings.Builder, xl: ^Xlat) {
 	fmt.sbprintf(sb, "    XRC_FN_ENTER(0x%xu)\n", xl.addr)
 	if xl.uses_x {fmt.sbprintf(sb, "    XRC_XENTRY\n")}
 	body := strings.to_string(xl.b)
-	if xl.dabi {body, _ = strings.replace_all(body, "XRC_RETURN(", xl.uses_x ? "XRC_RETURNXD(" : "XRC_RETURN_D(", context.temp_allocator)} // (eax as the result)
+	if xl.dabi {body, _ = x_replace_all(body, "XRC_RETURN(", xl.uses_x ? "XRC_RETURNXD(" : "XRC_RETURN_D(", context.temp_allocator)} // (eax as the result)
 	if xl.uses_x {
 		// the call / return macros that also move the xmm registers: one pass (the names cannot overlap, and no
 		// replacement makes another match)
@@ -2463,7 +2587,7 @@ x_append_function :: proc(sb: ^strings.Builder, xl: ^Xlat) {
 		}
 		from := 0
 		scan: for q := 0; q < len(body); q += 1 {
-			if body[q] != 'X' {continue}
+			if body[q] != 'X' || q + 1 >= len(body) || (body[q + 1] != 'C' && body[q + 1] != 'R') {continue} // (every name: XC.. / XRC_..)
 			if x_xm_abi {
 				// (XRC_XMASK_ABI: a computed target's call without the xmm sync: xrc.h XCALLMA / XCALLXMA)
 				ab := strings.has_prefix(body[q:], "XCALL(") ? "XCALLMA(" : strings.has_prefix(body[q:], "XCALLX(") ? "XCALLXMA(" : ""
@@ -2516,6 +2640,26 @@ x_append_function :: proc(sb: ^strings.Builder, xl: ^Xlat) {
 	fmt.sbprintf(sb, "}}\n")
 	if xl.uses_x {strings.write_string(sb, x_xm_on ? "#undef XRC_XIN_\n#undef XRC_XOUT_\n#undef XRC_XN_\n" : "#undef XRC_XIN_\n#undef XRC_XOUT_\n")}
 	if xl.uses_ix {strings.write_string(sb, "#undef XRC_IXIN_\n#undef XRC_IXOUT_\n")}
+	if xl.uses_ixv {for k in 0 ..< 8 {fmt.sbprintf(sb, "#undef XRC_XV%d\n", k)}}
+}
+
+// XRC_OPTNONE_LABELS=N (default 2000; 0: never): a function with N or more branch targets that is not in the profile's
+// hot set (xrc_layout.odin) is compiled without optimization (clang optnone). Clang -O1's register coalescer is
+// quadratic in a block's predecessors: FF13's 010340a0 (an HRESULT -> name lookup: 3700 `mov eax, name; jmp out`)
+// took 90 s alone (4 min in a loaded build) -- every whole build's last page; 1 s so. Its frame is 15 KB then.
+X_OPTNONE_ATTR :: "#if defined(__clang__)\n__attribute__((optnone, noinline))\n#endif\n"
+x_optnone_labels := -1
+
+x_optnone_init :: proc() {
+	if x_optnone_labels >= 0 {return}
+	x_optnone_labels = 2000
+	if v := os.get_env("XRC_OPTNONE_LABELS", context.temp_allocator); v != "" {
+		if n, ok := strconv.parse_int(v); ok && n >= 0 {x_optnone_labels = n}
+	}
+}
+
+x_optnone :: proc(xl: ^Xlat) -> bool {
+	return x_optnone_labels > 0 && len(xl.labels) >= x_optnone_labels && !(xl.addr in x_hot_set)
 }
 
 // The page manifest, DIR/.xrc_pages: each page file's hash, size and modification time as this run left it. A page
@@ -2588,6 +2732,8 @@ x_par_threads :: proc() -> int {
 x_par_run :: proc(n: int, fn: proc(i: int)) {
 	x_par_next, x_par_n, x_par_fn = 0, n, fn
 	work :: proc() {
+		ph := x_prof_enter()
+		defer x_prof_leave(ph)
 		for {
 			i := intrinsics.atomic_add(&x_par_next, 1)
 			if i >= x_par_n {break}
@@ -2607,13 +2753,15 @@ x_par_run :: proc(n: int, fn: proc(i: int)) {
 
 // one page of the translation (x_par_run): its functions translated in address order, the page file written
 X_Fn_Rec :: struct {a: u32, ok: bool, nins: int, reason: string, inl, dv: int, xm_named: u8, xm_unknown: bool, xm_callees: []u32}
-X_Page_Job :: struct {page: u32, addrs: []u32, recs: []X_Fn_Rec, changed: bool, line: string, text: string}
+X_Page_Job :: struct {page: u32, addrs: []u32, recs: []X_Fn_Rec, changed: bool, line: string, text: string, dur: time.Duration}
 x_jobs: []X_Page_Job
 x_job_out: string
 x_flush_time: time.Duration
 
 x_page_job :: proc(i: int) {
 	j := &x_jobs[i]
+	t0 := time.tick_now()
+	defer j.dur = time.tick_since(t0)
 	pg := strings.builder_make()
 	for a, k in j.addrs {
 		xl := x_translate(a, funcs[a])
@@ -2632,9 +2780,8 @@ x_page_job :: proc(i: int) {
 		free_all(context.temp_allocator)
 	}
 	if x_xm_on && x_job_out != "" {
-		// (XRC_XMASK: written once every function's mask is known, x_page_xm_flush)
-		j.text = strings.clone(strings.to_string(pg))
-		strings.builder_destroy(&pg)
+		// (XRC_XMASK: written once every function's mask is known, x_page_xm_flush; the builder's text kept as it is)
+		j.text = strings.to_string(pg)
 		return
 	}
 	if x_job_out != "" {
@@ -2658,12 +2805,11 @@ x_flush_page :: proc(dir: string, page: u32, sb: ^strings.Builder) -> bool {
 // (heap) is the caller's to record
 x_flush_page_rec :: proc(dir: string, page: u32, sb: ^strings.Builder) -> (bool, string) {
 	if strings.builder_len(sb^) == 0 {
-		// (--llvm: every function of the page is in its .ll -- an older .c of it must go, or both define them)
-		// (and a page whose functions all moved to the hot pages, xrc_layout.odin, or else they are defined twice)
+		// (a page whose functions all moved to the hot pages, xrc_layout.odin, or else they are defined twice)
 		if p := fmt.tprintf("%s/page_%04x.c", dir, page); os.exists(p) {os.remove(p); return true, ""}
 		return false, ""
 	}
-	hdr := page >= X_HOT_PAGE ? fmt.tprintf("/* hot page %d: x86->C (xrc), the profile's hot functions (xrc_layout.odin). Generated; do not edit. */\n#define XRC_PAGE 1\n#include \"xrc.h\"\n", page - X_HOT_PAGE) : fmt.tprintf("/* page %04x0000: x86->C (xrc). Generated; do not edit. */\n#define XRC_PAGE 1\n#include \"xrc.h\"\n", page)
+	hdr := isa_page_header(page) // (isa.odin: the guest's header -- x86's text as before)
 	body := strings.to_string(sb^)
 	name := fmt.tprintf("page_%04x.c", page)
 	path := fmt.tprintf("%s/%s", dir, name)
@@ -2675,16 +2821,25 @@ x_flush_page_rec :: proc(dir: string, page: u32, sb: ^strings.Builder) -> (bool,
 		if fs, fm, okf := x_file_mtime(path); okf && fs == size && fm == rec.mtime {same = true; mt = rec.mtime}
 	}
 	if !same {
-		text := strings.concatenate({hdr, body}, context.temp_allocator)
+		// (header and body compared and written as they are: no copy of the page put together first)
 		old, had := read_file(path)
-		same = had && string(old) == text
+		same = had && len(old) == len(hdr) + len(body) && string(old[:len(hdr)]) == hdr && string(old[len(hdr):]) == body
 		if had {delete(old)}
-		if !same {_ = os.write_entire_file(path, transmute([]u8)text)}
+		if !same {x_write_two(path, hdr, body)}
 		if _, fm, okf := x_file_mtime(path); okf {mt = fm}
 	}
 	line := fmt.aprintf("%s %016x %d %d\n", name, h, size, mt)
 	strings.builder_reset(sb)
 	return !same, line
+}
+
+// a file of two parts (x_flush_page_rec: the page's header and body); as os.write_entire_file, errors ignored
+x_write_two :: proc(path, a, b: string) {
+	f, err := os.open(path, os.O_WRONLY | os.O_CREATE | os.O_TRUNC, os.Permissions_Default_File)
+	if err != nil {return}
+	defer os.close(f)
+	_, _ = os.write(f, transmute([]u8)a)
+	_, _ = os.write(f, transmute([]u8)b)
 }
 
 // What the runtime needs from the exe besides its data sections, for loading the player's own copy (the retail exe:

@@ -42,6 +42,10 @@
 #define DMG_ONE_HIT 99999999u
 
 static int bst_ready, bst_keys, bst_speed = 100 /* (hundredths) */, bst_inv, bst_gil, bst_one_hit, bst_cp, bst_log;
+/* Kaizo (dev / testing, 2026-12-11: XRC_KAIZO_MODE=1, written by a dev launcher while <data>/kaizo has tables --
+ * launcher kaizo.odin): as WhiteRecomp's KAIZO MODE, only speed, max gil and max CP; invincible party and one-hit
+ * kills stay off */
+static int bst_kaizo;
 static unsigned bst_nkey, bst_key_at[16], bst_key_mask[16], bst_frame; /* (XRC_BOOST_KEYS, tools builds) */
 static u32 bst_gil_real;
 static int bst_gil_have;
@@ -63,6 +67,11 @@ static void bst_read(void) {
 	bst_gil = (e = xrc_getenv("XRC_BOOST_GIL")) != 0 && e[0] == '1';
 	bst_one_hit = (e = xrc_getenv("XRC_BOOST_ONE_HIT")) != 0 && e[0] == '1';
 	bst_cp = (e = xrc_getenv("XRC_BOOST_CP")) != 0 && e[0] == '1';
+	bst_kaizo = (e = xrc_getenv("XRC_KAIZO_MODE")) != 0 && e[0] == '1';
+	if (bst_kaizo) {
+		if (bst_inv || bst_one_hit) xrc_log("xrc: Kaizo: invincible party and one-hit kills stay off\n");
+		bst_inv = bst_one_hit = 0;
+	}
 	bst_log = xrc_tool_env("XRC_BOOST_LOG") != 0;
 	if ((e = xrc_tool_env("XRC_BOOST_KEYS")) != 0) /* (N:M,..: at frame N the keys of mask M pressed -- 1 F1, 2 F2, 4 F3, 8 F4, 16 F8: tests without a keyboard) */
 		while (*e && bst_nkey < 16) {
@@ -243,9 +252,9 @@ int alba_boost_frame(void) {
 		if (sp != bst_speed) { bst_speed = sp; k |= 1; }
 	}
 	if (k) {
-		if (k & 2) bst_inv = !bst_inv;
+		if (k & 2) bst_inv = !bst_inv && !bst_kaizo;
 		if (k & 4) { bst_gil = !bst_gil; if (!bst_gil) gil_off(); }
-		if (k & 8) bst_one_hit = !bst_one_hit;
+		if (k & 8) bst_one_hit = !bst_one_hit && !bst_kaizo;
 		if (k & 16) { bst_cp = !bst_cp; if (!bst_cp) cp_off(); }
 		bst_osd(3000);
 	}

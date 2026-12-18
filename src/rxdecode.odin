@@ -453,7 +453,7 @@ rx_function :: proc(a: u32, size: u32, alloc := context.allocator) -> (out: [dyn
 	if !sorted {
 		keys := make([]u64, len(out), context.temp_allocator)
 		for &i, k in out {keys[k] = u64(i.addr) << 32 | u64(k)}
-		slice.sort(keys)
+		x_sort_runs_u64(keys)
 		res := make([dynamic]Rx_Ins, len(out), alloc)
 		for key, k in keys {res[k] = out[int(key & 0xffffffff)]}
 		delete(out)

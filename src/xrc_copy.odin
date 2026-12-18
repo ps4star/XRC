@@ -28,7 +28,7 @@ x_copy_on :: proc() -> bool {
 
 // how many copy pairs start at ins[k] (0: not a run worth merging)
 x_copy_run :: proc(xl: ^Xlat, ins: []Rx_Ins, k: int) -> int {
-	if !x_copy_on() || ir_mode {return 0}
+	if !x_copy_on() {return 0}
 	simple :: proc(m: x86.Memory) -> bool {return m.segment == 0 && x86.mem_has_base(m) && !x86.mem_has_index(m)}
 	n := 0
 	sb, db: x86.Register

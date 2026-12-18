@@ -40,7 +40,6 @@ xrc is written in [Odin](https://odin-lang.org/). It does not include any game: 
 - [How the translation works](#how-the-translation-works)
 - [Optimizations](#optimizations)
 - [Profiles for inlining and devirtualization](#profiles-for-inlining-and-devirtualization)
-- [The LLVM IR backend (experimental)](#the-llvm-ir-backend-experimental)
 - [Repository layout](#repository-layout)
 - [License](#license)
 - [Copyright and game files](#copyright-and-game-files)
@@ -211,6 +210,14 @@ address, a size and code/data/write flags, an entry point, and functions with an
 | Entry point | `AddressOfEntryPoint` | `e_entry` | `LC_MAIN` or `LC_UNIXTHREAD` | ADDR |
 | Load address | the image base | its addresses; a PIE / `.so` at `--base` | its addresses | ADDR |
 
+**PowerPC (Xbox 360)**: an XEX2 file (compressed or not; encrypted ones need the console's key in `XRC_XEX_KEY` or
+the game folder's `data/xex_key.txt`, 32 hex digits — none is included, and the development kits' all-zero key is
+tried), a PowerPC PE or a big-endian PowerPC ELF goes to the PowerPC front end (`src/ppc_*.odin`; `--isa ppc` forces
+it). The functions are the file's own (`.pdata`, symbols), the entry point and every `bl` target; each is translated
+into the same page files, and the table is `xrc_ppc_table.c` (functions, imports, entry point).
+`examples/ppc-test` checks the translation of integer, ABI and VMX code against native results; `tools/xiso` lists and
+extracts Xbox 360 disc images.
+
 Notes on each format:
 
 - **PE.**
@@ -256,7 +263,6 @@ Notes on each format:
 | `--report FILE` | Write a TSV of every function with the columns `address`, `status`, `nins` (instruction count) and `reason`. `status` is `ok`, `manual` (hand-written), `unreachable`, or `override`, which means it needs a hand-written override and `reason` names the first instruction or construct xrc cannot do. |
 | `--table FILE` | Write the dispatch table, `xrc_table.c` (see [What xrc writes](#what-xrc-writes)). |
 | `--matched FILE` | Functions (hex addresses) that other code replaces in the dispatcher, for example functions recompiled from matching source. Translations call them only through the dispatcher, never directly. An empty file is fine. |
-| `--llvm` | Also write `page_XXXX.ll`: the functions the experimental LLVM IR backend can do (see [below](#the-llvm-ir-backend-experimental)). |
 | `-h`, `--help` | Print the options. |
 
 ## Environment variables
@@ -276,18 +282,28 @@ Every variable is optional. The defaults are the settings the FINAL FANTASY XIII
 | `XRC_ABI_KEEP=0` | on | Turns the callee-saved register plan off: every direct call reloads ebx, esi, edi and ebp afterwards. |
 | `XRC_INLINE=0` | on | Turns inlining off. |
 | `XRC_INLINE_MAX=N` | 24 | Inlines functions of up to N instructions. |
-| `XRC_INLINE_HOTMAX=N` | 64 | Inlines the hot list's functions of up to N instructions. |
+| `XRC_INLINE_HOTMAX=N` | 96 | Inlines the hot list's functions of up to N instructions (64 before 2026-12-17). |
 | `XRC_INLINE_HOTLIST=FILE` | `<data>/inline_hot.txt` | The hot list: hex addresses, one per line. `0` means no hot list. |
 | `XRC_INLINE_HOT=FILE` | none | Inlines only the functions listed in FILE, for testing. |
 | `XRC_DEVIRT=FILE` | `<data>/devirt_sites.txt` | The call-site profile for devirtualization. `0` turns devirtualization off. With no file, nothing is devirtualized. |
 | `XRC_DEVIRT_MIN=N` | 200 | Devirtualizes a call site only if the profile saw at least N calls there. |
 | `XRC_DEVIRT_PCT=P,Q` | 90,95 | Devirtualizes a call site when one target got at least P% of its calls, or two targets together Q%. |
 | `XRC_DIRECT_ABI=0` | on | Turns the direct-call entry off. When on, a stack-balanced function F is also emitted as `u32 xd_F(XCtx *c, esp, ecx, edx)`: a direct call passes esp, ecx and edx as arguments and gets eax back as the result, and neither side stores or reloads them (or eip) in `XCtx`. `xf_F` stays, as the wrapper the dispatcher and indirect calls use. FF13: about 1% less main-thread time in battle. |
+| `XRC_IVEC=0` | on | Emits the packed integer SSE2 / MMX / SSSE3 instructions lane by lane, as before 2026-12-11, instead of as `xrc.h`'s `xvi_*` helpers (the host's own vector instruction each). For comparing only. |
 | `XRC_RET_VERIFY=1` | off | Keeps the return-address check after a direct call to a stack-balanced function, or its inlined body. By default it is left out: `ret` pops the very slot the call wrote, so the check could only catch a callee that overwrote its own return address, which is fatal anyway. FF13: code 14% smaller, battle 3% faster without it. |
 | `XRC_LEAF_NOPREEMPT=1` | off | Drops the GIL preemption check at direct calls; the back edge of every loop with a call in it has one instead. Measured no faster on FF13. |
 | `XRC_STACK_FRAMES=1` | off | The stack balance follows a function through its `frame_prolog ADDR EBP` helper (`xrc.cfg`). More functions come out balanced, but FF13 measured 1% slower in battle. |
 | `XRC_IMPN=FILE` / `XRC_IMPN=0` | `<data>/import_stack.txt` | The imports' stack effects, for the stack balance: `dll name N` lines, measured by a runtime that logs the `ret N` of each import handler. A call through such an import's IAT slot is then `esp += N`, and the call site checks esp after it. `0`: none. The FF13 port ships without the file (with it, 594 more functions are balanced, but battle measured 1% slower). |
 | `XRC_JUMP_CHUNK=1` | off | Follows a direct jump to a function that nothing calls as part of the jumping function (a chunk, such as a shared epilogue), instead of translating it as a tail call. A tail call assumes the stack holds nothing of the jumper's but the return address, which code that is only jumped to need not. Experimental. |
+| `XRC_XMASK=0` | on | Turns the per-call-site xmm sync off. When on, a function keeps the xmm registers it names in C locals, and around a direct call stores and reloads only those the callee (transitively, through its own direct calls) can touch, from each function's xmm footprint; `data/xmm_free.txt` lists fast overrides that never touch them. FINAL FANTASY XIII-2: battle -4.4% main-thread time. `-DXRC_XMASK_CHECK` (page flags) checks the masks at run time. |
+| `XRC_NO_COPYRUN=1` | on | Turns copy runs off: a run of 4 or more `mov r, [s + k]; mov [d + k], r` dword pairs (MSVC's way of copying vectors and matrices) becomes one block copy, `rep movs` / `rep stos` (direction flag clear) a `memmove` / `memset` or a plain forward loop. The runtime header needs `XRC_COPYN`. |
+| `XRC_FWD=0` | on for FINAL FANTASY XIII | Frame-slot store-to-load forwarding (`src/xrc_fwd.odin`). In a function whose frame does not escape, a store to a stack slot also sets a C local, and later loads of the slot read the local, so the host compiler can keep the value in a register instead of reloading guest memory that any store might have changed. With it: `XRC_DSE` (a slot store overwritten before anything can read it is dropped) and `XRC_FRAME_BASE` (frame accesses addressed from the entry `esp`). `=1` turns it on for other games. `XRC_FWD_VERIFY=1` / `XRC_FRAME_VERIFY=1`: every forwarded read and frame address is compared with memory at run time (`xrc_fwd_bad`, `xrc_fb_bad`). FINAL FANTASY XIII, with the switches below: Linux field 6.52 -> 6.33 ms, Windows battle -1.3% main-thread time. |
+| `XRC_INL_FWD=0` | with `XRC_FWD` | Forwarding inside inlined bodies too (each gets its own slot locals). |
+| `XRC_FWD_SSE=0` | with `XRC_FWD` | `movss` / `movd` dword stores of an xmm register forwarded, and `movss` loads from a slot. |
+| `XRC_FWD_FAV=0` | with `XRC_FWD` | Accesses through a register (or a spill slot) known to hold a frame address resolved to their slot, from a forward data flow over the function. |
+| `XRC_FWD_VEC=0` | with `XRC_FWD` | 16-byte slots: `movaps` / `movups` / `movdqa` / `movdqu` stores forwarded to same-size loads (an `X128` local). |
+| `XRC_FWD_LDGEN=N` | 2 with `XRC_FWD` | Loads set the slot's local too, so a later load of the same slot reads the local: `2` within a basic block (short live ranges), `1` across the function (measured no faster), `0` off. `XRC_FWD_LDGEN_ALU=0`: only `mov` loads, not `cmp` / `test` / `add` ... reads. |
+| `XRC_FWD_PP=1` | off | `push r32` / `pop r32` through the slots too. Measured slower on FINAL FANTASY XIII. |
 
 ### Checking and debugging
 
@@ -304,14 +320,6 @@ Every variable is optional. The defaults are the settings the FINAL FANTASY XIII
 | `XRC_STACK_AUDIT=FILE` | Writes the stack audit's findings: places where code that the function map treats as a separate function uses its caller's frame. |
 | `XRC_X87_DEBUG=1` | Prints the x87 stack analysis's merge conflicts. |
 | `XRC_RX_SLOW=1` | Decodes with rexcode's general decoder instead of xrc's one-instruction fast path, to check the decoder. |
-
-### LLVM IR backend (`--llvm`)
-
-| Variable | Effect |
-|---|---|
-| `XRC_IR_WHY=1` | Prints why each function stays C. |
-| `XRC_IR_OFF=feat,...` | Sends functions using those features back to C, to bisect a wrong translation. The features are `btm`, `cmpxchg`, `cpuid`, `div`, `flags`, `mmx`, `mul816`, `mxcsr`, `psr`, `rcr`, `rep`, `rot816`, `shld`, `x87t`, `xadd`, `xchgm`. |
-| `XRC_IR_INLINE=0` | Turns inlining off in the IR. |
 
 ## The game folder
 
@@ -406,7 +414,6 @@ A `fast` routine is a function `void XRC_CC xo_<addr>(XCtx *c)` with the transla
 | `<out>/page_XXXX.c` | The translations of the functions in the 64 KB page `XXXX0000`. Each has a `void XRC_CC xf_<addr>(XCtx *c)` and an `XRC_THUNK(<addr>)` entry, and the page includes only `xrc.h`. |
 | `<out>/.xrc_pages` | Each page file's hash, size and time. A page whose content did not change is not rewritten, so its timestamp stays and a build skips it. |
 | `<out>/overrides/` | The game folder's `.c`/`.h` files. |
-| `<out>/page_XXXX.ll` | With `--llvm`: the functions done as LLVM IR, which are then left out of the `.c` page. |
 | `--table` file | The dispatch table, described below. |
 | `--report` file | One line per function: `address`, `status`, `nins`, `reason`. |
 
@@ -477,6 +484,46 @@ Beyond those, a runtime implements the program's imports and loads the executabl
 
 The FINAL FANTASY XIII port's runtime does all of that for that game. It is a separate project and is not included
 here. `include/xrc.h` is a copy of the header that runtime uses, with the additions for other formats.
+
+### A fast runtime
+
+A translated program spends its time in two places: its own translated functions, and the runtime they call. What the
+runtime does on the hot paths decides much of the speed. In a profile of the FINAL FANTASY XIII port's main thread
+(headless, a battle), about 40% of the samples are outside translated code -- and most of that is waiting (spinning
+before sleeping while another guest thread runs), not work. What matters:
+
+- **The dispatcher.** Every indirect call (a vtable, a function pointer, a callback) whose call-site cache misses goes
+  to `xrc_dispatch_ic`. A binary search of `xrc_fns` there is ~16 dependent loads, mostly cache misses: about a
+  microsecond a miss in a large program. Build a hash table of `xrc_fns` once (open addressing, at least twice as many
+  slots as functions) and put a small direct-mapped cache of recent targets in front of it; look a target up once per
+  miss, not twice; and fill both entries of the site's `XIc` (the old target moves to `addr2` / `fn2`: a site that
+  alternates between two classes then always hits). `examples/linux-i386/runtime/runtime.c` does all of that: 5-6x
+  faster than its old binary search per miss, warm or cold (55,000 functions).
+- **Imports through the call-site cache.** Fill `XIc.imp` with the import's slot + 1 and `XIc.fn` with its handler, so
+  a repeated import call never reaches the dispatcher (`xrc_imp_enter` runs first, for runtimes that track it).
+- **Threads.** If guest threads take turns under one lock (a GIL, as the FINAL FANTASY XIII runtime does), the time a
+  thread spends spinning for it shows in a profiler as runtime time. Count it separately from the runtime's real work
+  before optimizing: it is the cost of the threads not running at once, and the fix is in the scheduling (who gets the
+  lock when), not in the code. Spin before sleeping only for waits that are usually short.
+- **`fs:` / `gs:`.** `XRC_SEG_FS` / `XRC_SEG_GS` default to thread-local variables, read at every `fs:` access (each
+  function with a Windows SEH frame has two). Clang's native TLS makes that one or a few loads; MinGW GCC's emulated
+  TLS makes it a call. A runtime can define `XRC_SEG_FS` itself, e.g. as a field of its own per-thread block reached
+  through one fixed TLS slot (the FINAL FANTASY XIII runtime: `xrc_teb`).
+- **Compiler flags.** `-O1` or more (the helpers in `xrc.h` must inline: never `-O0` for the pages), Clang, and the
+  host CPU's features: `-march=x86-64-v2` or `-march=native` on x86-64 (SSE4.1 gives `xrc.h` its one-instruction
+  roundings), the default on ARM64 (the packed SSE ops become NEON vectors there: `XRC_GVEC`). Keep
+  `-fno-strict-aliasing -fwrapv -ffp-contract=off`. The runtime's own loops (audio, pixel conversion) vectorize only
+  at `-O2` or more.
+- **Packed integer SIMD.** The integer SSE2 / MMX instructions (`paddw`, `pmullw`, `packuswb`, `punpcklbw`, the
+  shifts, `pshufd`, `psadbw`, SSSE3 `pshufb` ...: video and audio codecs, pixel blending, hashing) become `xrc.h`'s
+  `xvi_*` helpers, one per instruction: the host's own SSE2 instruction on x86 (SSSE3 where the build has it), NEON
+  on ARM64, the lane-by-lane C otherwise -- every one checked bit for bit against the lane code and the CPU
+  (`examples/simd-i386`). Before 2026-12-11 they were 8-16 scalar operations through memory each, which compilers do
+  not turn back into vector code: a pixel-blend loop ran 12-20x slower. `XRC_IVEC=0` at translation gives the old
+  lane code, to compare.
+- **Profile first.** On Linux, `perf record -g` on the running program and `perf report --sort sym` per thread
+  (`--tid`); the translated functions are `xf_<address>` / `xd_<address>`, so everything else is the runtime, the
+  libraries, or the kernel.
 
 ## Tutorial: overrides for your own executable
 
@@ -748,6 +795,15 @@ All of these are on by default unless noted, and each has a switch to turn it of
   - Its returns check the popped return address, as a real call does.
   - Only one level: calls inside an inlined body stay calls.
   - x87 and MMX code, stack slots and functions that never return are not inlined.
+- **Per-call xmm sync** (`src/xrc_xmask.odin`, `XRC_XMASK`). Around a direct call only the xmm registers the callee
+  can touch are stored and reloaded.
+- **Copy runs and `rep` strings** (`src/xrc_copy.odin`). Runs of dword copies and `rep movs` / `rep stos` become block
+  copies the host compiler turns into vector loads and stores.
+- **Frame-slot forwarding** (`src/xrc_fwd.odin`, `XRC_FWD`; on for FINAL FANTASY XIII). Guest memory is one array to
+  the host compiler, so any store may change what the next load reads, and a value spilled to the stack is reloaded
+  from memory. In a function whose frame does not escape, stores to stack slots also go to C locals and later loads
+  read those, through inlined bodies, xmm and 16-byte slots, and registers that hold frame addresses. Each step was
+  checked with `XRC_FWD_VERIFY=1` (no differences in battle and field runs) and kept only when it measured faster.
 - **Devirtualization.** An indirect call site (a virtual method or function pointer) gets a guarded fast path if a
   profile saw at least 90% of its calls go to one function, or 95% to two. `if (target == F)` runs F's inlined body
   or a direct call, and anything else takes the normal dispatch. The guard compares the real target, so a wrong
@@ -775,27 +831,6 @@ functions called over about 10,000 times a second in either scene.
 
 Without profiles, xrc still inlines small functions. It just has no hot list and devirtualizes nothing.
 
-## The LLVM IR backend (experimental)
-
-`--llvm` (`src/xrc_ir.odin`) writes `page_XXXX.ll` beside each `page_XXXX.c`.
-- Each function goes into the `.ll` file instead of the C file, with the same `xf_<addr>(XCtx*)` symbol and calling
-  protocol. The dispatch table, the C pages and the runtime link to it unchanged.
-- At the end, xrc prints how many functions became IR, and the most common reasons the rest stayed C.
-
-How it works:
-- **CFG.** Blocks start at the entry, at every branch target, and after every branch, return or call.
-- **SSA.** The registers and the five flags (ZF SF CF OF PF) are SSA values, joined by phis at block starts.
-- **Flags** are computed eagerly as `i1` values. LLVM deletes the unused ones and folds `cmp` + `jcc` into one
-  compare.
-- **`XCtx` is `noalias`.** No `XCtx` ever lives in guest memory, so LLVM can keep its fields in registers across
-  guest stores.
-- **Calls** follow the C path's protocol. Indirect calls use an inline cache through `xrc_ir_icall`, which the
-  runtime provides.
-- **The C path's inlining set** is inlined too, as `alwaysinline` copies, along with profiled devirtualization.
-
-Coverage on FINAL FANTASY XIII is every function. Compile the `.ll` files with `clang -O2` and link them with the C
-pages. The backend works but is not what the port ships, which uses the C output.
-
 ## Repository layout
 
 ```
@@ -817,8 +852,7 @@ xrc/
 │   ├── xrc_flags.odin        flag liveness and compare-branch fusion
 │   ├── xrc_rdfold.odin       read-only constant folding
 │   ├── xrc_sync.odin         register-sync trimming
-│   ├── xrc_fp.odin           x87 and SSE
-│   └── xrc_ir.odin           the LLVM IR backend
+│   └── xrc_fp.odin           x87 and SSE
 ├── examples/
 │   └── linux-i386/           a Linux program translated and run (see Quick start)
 │       ├── demo.c, lib.c     the program and its shared library

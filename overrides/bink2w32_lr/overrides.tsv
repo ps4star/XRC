@@ -1,0 +1,9 @@
+# Functions of LIGHTNING RETURNS' bink2w32.dll that are not translated but covered (ovr_bink.c here).
+# address	kind	name / why
+10033200	manual	ftol64 (st0 -> edx:eax, truncated)
+10033230	manual	ftol64 (its jmp thunk)
+100305f0	unreachable	SSE3 (addsubps / movsldup) transform, from the table 1003b3b0 picked only when cpuid says SSE3 (10027a85) -- xrc_cpuid never does
+10030700	unreachable	SSE3 (addsubps / movsldup) transform, from the table 1003b3b0 picked only when cpuid says SSE3 (10027a85) -- xrc_cpuid never does
+10030810	unreachable	SSE3 (addsubps / movsldup) transform, from the table 1003b3b0 picked only when cpuid says SSE3 (10027a85) -- xrc_cpuid never does
+10030910	unreachable	SSE3 (addsubps / movsldup) transform, from the table 1003b3b0 picked only when cpuid says SSE3 (10027a85) -- xrc_cpuid never does
+10030a10	unreachable	SSE3 (addsubps / movsldup) transform, from the table 1003b3b0 picked only when cpuid says SSE3 (10027a85) -- xrc_cpuid never does

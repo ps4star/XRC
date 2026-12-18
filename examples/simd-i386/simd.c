@@ -1,5 +1,5 @@
-/* simd.c - checks xrc's integer SIMD translations (SSE2 xmm and MMX mm forms, psrldq / pslldq, SSSE3 pmaddubsw /
- * pshufb, lock xchg, pause) against the CPU: every op on many inputs (random, and the lane edge values that saturate),
+/* simd.c - checks xrc's integer SIMD translations (SSE2 xmm and MMX mm forms, the shifts by an immediate, psrldq /
+ * pslldq, pshufd / pshuflw / pshufhw, the movemasks, SSSE3 pmaddubsw / pshufb, lock xchg, pause) against the CPU: every op on many inputs (random, and the lane edge values that saturate),
  * each result printed in hex. run.sh compares the native run with the translation's. No C library (int 0x80). */
 typedef unsigned char u8;
 typedef unsigned int u32;
@@ -51,6 +51,16 @@ static u8 A[16] __attribute__((aligned(16))), B[16] __attribute__((aligned(16)))
 		: "=m"(*(u64 *)R) : "m"(*(u64 *)A), "m"(*(u64 *)(B + 8)) : "mm3"); res(#op " mm", R, 8); \
 } while (0)
 #define BOTH(op) do { XOP(op); MOP(op); } while (0)
+/* pshufd / pshuflw / pshufhw $n, B -> R (register and memory source) */
+#define XSHUF(op, n) do { \
+	__asm__ volatile("movdqa %1, %%xmm1\n\t" #op " $" #n ", %%xmm1, %%xmm6\n\tmovdqa %%xmm6, %0" : "=m"(R) : "m"(B) : "xmm1", "xmm6"); \
+	res(#op " " #n " x", R, 16); \
+	__asm__ volatile(#op " $" #n ", %1, %%xmm6\n\tmovdqa %%xmm6, %0" : "=m"(R) : "m"(B) : "xmm6"); \
+	res(#op " " #n " xm", R, 16); } while (0)
+/* pmovmskb / movmskps / movmskpd of A into a general register */
+#define XMSK(op) do { u32 m_; \
+	__asm__ volatile("movdqa %1, %%xmm7\n\t" #op " %%xmm7, %0" : "=r"(m_) : "m"(A) : "xmm7"); \
+	out(#op " "); hex(m_); out("\n"); } while (0)
 #define XIMM(op, n) do { \
 	__asm__ volatile("movdqa %1, %%xmm4\n\t" #op " $" #n ", %%xmm4\n\tmovdqa %%xmm4, %0" : "=m"(R) : "m"(A) : "xmm4"); \
 	res(#op " " #n " x", R, 16); } while (0)
@@ -86,6 +96,13 @@ void _start(void) {
 		MIMM(psllw, 4); MIMM(psllw, 16); MIMM(psrld, 5); MIMM(psrld, 32); MIMM(psrad, 7); MIMM(psrad, 31); MIMM(psrad, 99);
 		MIMM(pslld, 4); MIMM(pslld, 31); MIMM(psrlq, 1); MIMM(psrlq, 33); MIMM(psrlq, 64); MIMM(psllq, 12); MIMM(psllq, 63);
 		MIMM(psllq, 90);
+		XIMM(psrlw, 0); XIMM(psrlw, 3); XIMM(psrlw, 15); XIMM(psrlw, 16); XIMM(psraw, 1); XIMM(psraw, 15); XIMM(psraw, 40);
+		XIMM(psllw, 4); XIMM(psllw, 16); XIMM(psrld, 5); XIMM(psrld, 32); XIMM(psrad, 7); XIMM(psrad, 31); XIMM(psrad, 99);
+		XIMM(pslld, 4); XIMM(pslld, 31); XIMM(psrlq, 1); XIMM(psrlq, 33); XIMM(psrlq, 64); XIMM(psllq, 12); XIMM(psllq, 63);
+		XIMM(psllq, 90);
+		XSHUF(pshufd, 0x1b); XSHUF(pshufd, 0xe4); XSHUF(pshufd, 0x4e); XSHUF(pshufd, 0); XSHUF(pshuflw, 0xb1);
+		XSHUF(pshuflw, 0xff); XSHUF(pshufhw, 0x1b); XSHUF(pshufhw, 0x39);
+		XMSK(pmovmskb); XMSK(movmskps); XMSK(movmskpd);
 		if ((it & 7) == 0) shifts_by_reg();
 	}
 	/* lock xchg with memory, and pause */

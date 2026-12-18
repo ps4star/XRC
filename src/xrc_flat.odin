@@ -46,13 +46,28 @@ x_flat_pairs := [?][2]string {
 // the instruction's accesses through _ea (emitted from start on) as MX*
 x_flat_rewrite :: proc(xl: ^Xlat, start: int) {
 	seg := string(xl.b.buf[start:])
-	if strings.index(seg, "(_ea") < 0 && strings.index(seg, ", _ea") < 0 {return}
-	out := strings.clone(seg, context.temp_allocator)
-	for p in x_flat_pairs {
-		if strings.index(out, p[0]) >= 0 {out, _ = strings.replace_all(out, p[0], p[1], context.temp_allocator)}
+	if x_index(seg, "(_ea") < 0 && x_index(seg, ", _ea") < 0 {return}
+	// (one pass, the names at each M / X: what replacing each pair in turn gave -- no two names overlap, and no
+	// replacement makes another match)
+	out := strings.builder_make(0, len(seg) + 16, context.temp_allocator)
+	from := 0
+	scan: for q := 0; q < len(seg); q += 1 {
+		if seg[q] != 'M' && seg[q] != 'X' {continue}
+		for p in x_flat_pairs {
+			if strings.has_prefix(seg[q:], p[0]) {
+				strings.write_string(&out, seg[from:q])
+				strings.write_string(&out, p[1])
+				q += len(p[0]) - 1
+				from = q + 1
+				continue scan
+			}
+		}
 	}
+	if from == 0 {return} // (nothing to rename)
+	strings.write_string(&out, seg[from:])
+	t := strings.to_string(out)
 	resize(&xl.b.buf, start)
-	strings.write_string(&xl.b, out)
+	strings.write_string(&xl.b, t)
 }
 
 // a C identifier alone (a register or temp variable)

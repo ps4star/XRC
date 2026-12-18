@@ -611,10 +611,21 @@ static X128 b1_tpoint(u32 m, X128 v) {
 	acc = ex_addps(acc, ex_mulps(r2, SH_(v, v, 0xaa)));
 	return ex_addps(acc, r3);
 }
+/* the game's culler: every caller (the scene walks 00a5fdc0 / 00a61730 / 00a62770 / 00a64b80, Bone::UpdateWorld) asks
+ * "is this sphere inside the view" here. 12-13: trees flickered in and out as the camera moved -> it says yes to all
+ * (XRC_GAME_CULL=1: the game's test, as before) */
+static int b1_game_cull = -1;
 void XRC_CC xo_00a6d110(XCtx *c) {
 	u32 E = c->esp, m = M32(E + 4), vp = M32(E + 8), r = M32(E + 12) ^ M32(0x00d56100u), al;
 	X128 v, p0, p1, q;
-	int md = mode();
+	int md;
+	if (__builtin_expect(b1_game_cull < 0, 0)) { const char *e = xrc_getenv("XRC_GAME_CULL"); b1_game_cull = e && atoi(e) > 0; }
+	if (!b1_game_cull) {
+		c->eax = ((((E - 4) & ~15u) - 0x30 + 0x20) & ~0xffu) | 1u; c->ecx = m + 0x40; c->edx = vp;
+		xrc_cdecl_ret(c);
+		return;
+	}
+	md = mode();
 	ORIGS(0x00a6d110u);
 	B1_TIME(0x00a6d110u, xo_00a6d110)
 	if (md == 2) { orig(c); return; }

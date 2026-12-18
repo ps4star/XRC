@@ -76,6 +76,9 @@ x_call_nopre := false
 // neither them nor eip in XCtx -- plus the usual xf_F(XCtx *c) as a wrapper (XRC_DWRAP: the dispatcher, indirect calls, the
 // runtime). Direct calls to F (XCALLRDK) then skip the stores and loads of esp, eax and eip around the call.
 x_dabi_on := false
+// XRC_IVEC (default on; =0: off, to compare): the 66 0F integer SIMD ops on xmm registers as xrc.h xvi_* helpers -- the
+// host's own SSE2 instruction on x86 -- not lane by lane (xrc_fp.odin simd_int_vec_fn)
+x_ivec_on := true
 x_dabi_ok :: proc(a: u32) -> bool {return x_dabi_on && !x_stk_verify && x_balanced(a) && !(a in x_fast)} // (XRC_STACK_VERIFY: off -- an xd_ function leaves XCtx's esp stale, what the check reads)
 x_balanced :: proc(target: u32) -> bool {_, ok := x_stk_n[target]; return ok && x_stk_on && target != 0 && target in x_direct_ok}
 x_stk_n: map[u32]i32 // the functions with an N (read by x_call; written once, before the translation)
@@ -155,7 +158,6 @@ stk_writes :: proc(i: ^Rx_Ins) -> (w: u8) {
 	return
 }
 
-@(private = "file")
 stk_class :: proc(i: ^Rx_Ins) -> X_Stk_Op {
 	mn := i.inst.mnemonic
 	n := int(i.inst.operand_count)
@@ -223,6 +225,12 @@ stk_class :: proc(i: ^Rx_Ins) -> X_Stk_Op {
 stk_decode :: proc(a, size: u32) -> (f: X_Stk_Fn) {
 	ins, bad := rx_function(a, size, context.temp_allocator)
 	if bad != 0 || len(ins) == 0 {return}
+	return stk_decode_ins(ins[:], a, size)
+}
+
+// stk_decode from instructions already decoded (rx_function(a, size): x_fwd_plan has them)
+stk_decode_ins :: proc(ins: []Rx_Ins, a, size: u32) -> (f: X_Stk_Fn) {
+	if len(ins) == 0 {return}
 	n := len(ins)
 	idx := make(map[u32]i32, n, context.temp_allocator)
 	for &i, k in ins {idx[i.addr] = i32(k)}

@@ -31,6 +31,7 @@ import x86 "core:rexcode/isa/x86"
 X_SYNC_ALL :: u8(0x7f)
 
 x_sync_on: int = -1
+x_sync_inl: bool // (XRC_SYNC_INL, default on: a call-free inlined body is plain code to the plan -- x_sync_inl_ok)
 x_sync_lo, x_sync_hi: u32
 x_sync_sites, x_sync_st_saved, x_sync_ld_saved, x_sync_st_all, x_sync_ld_all: int
 
@@ -74,11 +75,63 @@ x_sync_scan :: proc(t: string) -> (rd, wr: u8) {
 		if isw {wr |= bit}
 		if isr {rd |= bit}
 	}
-	if strings.contains(t, "XRC_DIV(") || strings.contains(t, "XRC_IDIV(") {rd |= 1 | 4; wr |= 1 | 4}
+	if strings.index_byte(t, 'X') >= 0 && (x_contains(t, "XRC_DIV(") || x_contains(t, "XRC_IDIV(")) {rd |= 1 | 4; wr |= 1 | 4}
 	return
 }
 
 x_sync_count :: proc(t, w: string) -> int {return strings.count(t, w)}
+
+// x_sync_plan's look at an instruction's C in one pass (what the strings.count / strings.contains calls there found:
+// a third of the translation's time when it was those): its calls and returns, and whether something in it makes it
+// opaque. pre: it has "XRC_INL_PREEMPT() goto" (the caller then takes the slow way, which edits the text first)
+x_sync_classify :: proc(t: string) -> (ncall, nret: int, opaque, pre: bool) {
+	for q := 0; q < len(t); q += 1 {
+		r := t[q:]
+		switch t[q] {
+		case 'X':
+			if len(r) < 4 || (r[1] != 'C' && r[1] != 'R') {continue}
+			if strings.has_prefix(r, "XCALL") || strings.has_prefix(r, "XC_(") || strings.has_prefix(r, "XCD_(") ||
+			   strings.has_prefix(r, "XCDK_(") || strings.has_prefix(r, "XCRDK_(") {ncall += 1}
+			else if strings.has_prefix(r, "XRC_") {
+				r4 := r[4:]
+				if strings.has_prefix(r4, "RETURN") {nret += 1}
+				else if strings.has_prefix(r4, "INL_") {
+					opaque = true
+					if strings.has_prefix(r4, "INL_PREEMPT() goto") {pre = true}
+				} else if strings.has_prefix(r4, "SPILL") || strings.has_prefix(r4, "FILL") {opaque = true}
+			}
+		case '/': if len(r) > 3 && r[3] == 'i' && strings.has_prefix(r, "/* inlined") {opaque = true}
+		case 'x': if len(r) > 2 && r[1] == '_' && r[2] == 'd' && strings.has_prefix(r, "x_dv_") {opaque = true}
+		case '_': if len(r) > 2 && r[1] == 'a' && r[2] == ' ' && strings.has_prefix(r, "_a != _b") {opaque = true}
+		case 'c': if q + 3 < len(t) && t[q + 1] == '-' && t[q + 2] == '>' && t[q + 3] == 'e' {opaque = true}
+		}
+	}
+	return
+}
+
+// (2026-12-11) an instruction whose C holds an inlined body that is no sync point: the body makes no call and no return
+// of its own, its returns are unchecked (XRC_INL_RET(n, 0x0u, ..): the check's slow path, which stores every local, is
+// not compiled), and nothing else in it is opaque (no c-> register, spill, fill or devirtualized call). Then the plan
+// treats it as any other instruction -- reading the registers its C names, writing the ones it assigns, killing none
+// (a union over the body's paths: conservative) -- where it used to make every register live before it and dirty
+// after it (full syncs at the calls and the return around every inlined site; measured with tools/xmb: inlined leaves
+// were slower than calls in the functions that had them, the trimmed syncs lost).
+x_sync_inl_ok :: proc(t: string) -> bool {
+	if !x_sync_inl || !strings.contains(t, "/* inlined") {return false}
+	for q := 0; q < len(t); {
+		i := strings.index(t[q:], "XRC_INL_")
+		if i < 0 {break}
+		r := t[q + i:]
+		if !strings.has_prefix(r, "XRC_INL_RET(") {return false}
+		cm := strings.index_byte(r, ',')
+		if cm < 0 || !strings.has_prefix(r[cm + 1:], " 0x0u,") {return false}
+		q += i + 8
+	}
+	u, _ := x_replace_all(t, "/* inlined", "/* inl", context.temp_allocator)
+	u, _ = x_replace_all(u, "XRC_INL_RET(", "XRC_IRET(", context.temp_allocator)
+	ncall, nret, opq, _ := x_sync_classify(u)
+	return ncall == 0 && nret == 0 && !opq
+}
 
 // the end of the macro call starting at `at` (its name): past the ')' matching its '(' and the ';' after
 x_sync_macro_end :: proc(t: string, at: int) -> (int, bool) {
@@ -123,6 +176,7 @@ X_Sync_Kind :: enum u8 {Plain, Opaque, Call, Ret}
 x_sync_init :: proc() {
 	if x_sync_on >= 0 {return}
 	x_sync_on = os.get_env("XRC_SYNC_TRIM", context.temp_allocator) == "0" ? 0 : 1
+	x_sync_inl = os.get_env("XRC_SYNC_INL", context.temp_allocator) == "1" // (2026-12-12: off by default again -- see xrc.odin x_ipl_leafmax; XRC_SYNC_INL=1 on)
 	// XRC_SYNC_RANGE=lo-hi (hex): only the functions starting there (bisecting a wrong trim)
 	x_sync_hi = 0xffffffff
 	if v := os.get_env("XRC_SYNC_RANGE", context.temp_allocator); v != "" {
@@ -157,20 +211,21 @@ x_sync_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, spans: [][2]int, entry: u32) {
 
 	for &i, k in ins {
 		t := buf[spans[k][0]:spans[k][1]]
-		// (a back edge's XRC_INL_PREEMPT is no sync point: it stores every local only on its rare path, where a stale one is
-		// harmless -- a register whose local is stale is one this function does not read again -- and loads nothing)
-		if strings.contains(t, "XRC_INL_PREEMPT() goto") {t, _ = strings.replace_all(t, "XRC_INL_PREEMPT() ", "", context.temp_allocator)}
-		ncall := x_sync_count(t, "XCALL") + x_sync_count(t, "XC_(") + x_sync_count(t, "XCD_(") + x_sync_count(t, "XCDK_(") + x_sync_count(t, "XCRDK_(")
-		nret := x_sync_count(t, "XRC_RETURN")
-		if ncall + nret > 1 || strings.contains(t, "/* inlined") || strings.contains(t, "XRC_INL_") || strings.contains(t, "x_dv_") ||
-		   strings.contains(t, "_a != _b") || strings.contains(t, "XRC_SPILL") || strings.contains(t, "XRC_FILL") || strings.contains(t, "c->e") {
+		ncall, nret, opq, pre := x_sync_classify(t)
+		if pre {
+			// (a back edge's XRC_INL_PREEMPT is no sync point: it stores every local only on its rare path, where a stale one is
+			// harmless -- a register whose local is stale is one this function does not read again -- and loads nothing)
+			t, _ = x_replace_all(t, "XRC_INL_PREEMPT() ", "", context.temp_allocator)
+			ncall, nret, opq, _ = x_sync_classify(t)
+		}
+		if (ncall + nret > 1 || opq) && !(ncall + nret == 0 && x_sync_inl_ok(t)) {
 			kind[k] = .Opaque
 			continue
 		}
 		if ncall + nret == 1 {
 			// (only an instruction's own call or ret, which are unconditional: anything else keeps the full sync)
 			if (ncall == 1 && i.inst.mnemonic != .CALL) || (nret == 1 && i.inst.mnemonic != .RET) {kind[k] = .Opaque; continue}
-			at := ncall == 1 ? strings.index(t, "XCALL") : strings.index(t, "XRC_RETURN")
+			at := ncall == 1 ? x_index(t, "XCALL") : x_index(t, "XRC_RETURN")
 			if at < 0 {kind[k] = .Opaque; continue}
 			e, ok := x_sync_macro_end(t, at)
 			if !ok {kind[k] = .Opaque; continue}
@@ -196,6 +251,7 @@ x_sync_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, spans: [][2]int, entry: u32) {
 		}
 	}
 
+	x_tph_add(8)
 	// edges: each instruction's C falls into the next one's (more edges than the code has is only conservative), and
 	// its gotos to the instructions' labels
 	succ := make([dynamic][2]i32, 0, 2 * n, ta)
@@ -213,7 +269,26 @@ x_sync_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, spans: [][2]int, entry: u32) {
 	}
 	ent := i32(0)
 	if j, ok := idx[entry]; ok {ent = j}
+	// (the edges as lists per instruction, its predecessors and its successors: the dataflow below visits the
+	// instructions in order and takes each one's inputs as they are now -- a fixed point in a few rounds (one more than
+	// the loops nest), where a round that updated the edges in a pass of their own moved facts one instruction a round
+	// (quadratic: half the translation's time))
+	pc := make([]i32, n + 1, ta)
+	sc := make([]i32, n + 1, ta)
+	for e in succ {pc[e[1] + 1] += 1; sc[e[0] + 1] += 1}
+	for k in 0 ..< n {pc[k + 1] += pc[k]; sc[k + 1] += sc[k]}
+	pl := make([]i32, len(succ), ta)
+	sl := make([]i32, len(succ), ta)
+	{
+		pf := make([]i32, n, ta)
+		sf := make([]i32, n, ta)
+		for e in succ {
+			pl[pc[e[1]] + pf[e[1]]] = e[0]; pf[e[1]] += 1
+			sl[sc[e[0]] + sf[e[0]]] = e[1]; sf[e[0]] += 1
+		}
+	}
 
+	x_tph_add(9)
 	// dirty: forward
 	din := make([]u8, n, ta)
 	dout := make([]u8, n, ta)
@@ -223,18 +298,17 @@ x_sync_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, spans: [][2]int, entry: u32) {
 	for changed := true; changed; {
 		changed = false
 		for k in 0 ..< n {
+			iv := din[k]
+			for q in pc[k] ..< pc[k + 1] {iv |= dout[pl[q]]}
+			din[k] = iv
 			o: u8
 			switch kind[k] {
-			case .Plain: o = din[k] | wr[k]
+			case .Plain: o = iv | wr[k]
 			case .Opaque: o = X_SYNC_ALL
 			case .Call: o = wr2[k] | (rk[k] ? 1 : 0)
 			case .Ret: o = X_SYNC_ALL
 			}
 			if o != dout[k] {dout[k] = o; changed = true}
-		}
-		for e in succ {
-			nv := din[e[1]] | dout[e[0]]
-			if nv != din[e[1]] {din[e[1]] = nv; changed = true}
 		}
 	}
 	// (otherwise the entry's dirty set is empty: the locals are loaded from XCtx -- every din starts so)
@@ -247,18 +321,17 @@ x_sync_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, spans: [][2]int, entry: u32) {
 		for changed := true; changed; {
 			changed = false
 			for k in 0 ..< n {
+				iv := mw[k]
+				for q in pc[k] ..< pc[k + 1] {iv |= mwo[pl[q]]}
+				mw[k] = iv
 				o: u8
 				switch kind[k] {
-				case .Plain: o = mw[k] | wr[k]
+				case .Plain: o = iv | wr[k]
 				case .Opaque: o = X_SYNC_ALL
-				case .Call: o = mw[k] | wr[k] | wr2[k]
-				case .Ret: o = mw[k] | wr[k]
+				case .Call: o = iv | wr[k] | wr2[k]
+				case .Ret: o = iv | wr[k]
 				}
 				if o != mwo[k] {mwo[k] = o; changed = true}
-			}
-			for e in succ {
-				nv := mw[e[1]] | mwo[e[0]]
-				if nv != mw[e[1]] {mw[e[1]] = nv; changed = true}
 			}
 		}
 	}
@@ -270,11 +343,10 @@ x_sync_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, spans: [][2]int, entry: u32) {
 	fm := make([]u8, n, ta)
 	for changed := true; changed; {
 		changed = false
-		for e in succ {
-			nv := lout[e[0]] | lin[e[1]]
-			if nv != lout[e[0]] {lout[e[0]] = nv; changed = true}
-		}
 		for k := n - 1; k >= 0; k -= 1 {
+			ov := lout[k]
+			for q in sc[k] ..< sc[k + 1] {ov |= lin[sl[q]]}
+			lout[k] = ov
 			v: u8
 			switch kind[k] {
 			case .Plain: v = rd[k] | (lout[k] &~ kill[k])
@@ -294,6 +366,7 @@ x_sync_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, spans: [][2]int, entry: u32) {
 		}
 	}
 
+	x_tph_add(10)
 	// the masks into the C
 	any := false
 	for k in 0 ..< n {if (kind[k] == .Call && (sm[k] != X_SYNC_ALL || fm[k] != X_SYNC_ALL)) || (kind[k] == .Ret && sm[k] != X_SYNC_ALL) {any = true; break}}

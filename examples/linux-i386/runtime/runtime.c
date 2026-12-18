@@ -3,7 +3,8 @@
  *
  *   - guest memory: one 4 GB block (xrc_mem), the program's segments loaded at their addresses in it
  *   - a PIE is placed where xrc placed it (xrc_load_base) and its relocations applied, as Linux's loader would
- *   - the dispatcher: a guest address -> its translation (a binary search of xrc_fns)
+ *   - the dispatcher: a guest address -> its translation (a hash table of xrc_fns behind a small cache; call sites
+ *     cache two targets each)
  *   - imports: each one the program takes from a shared library gets an address of its own, bound into its GOT slot;
  *     calls there run a native C function instead (here lib_scale and lib_name, the demo's library)
  *   - system calls (int 0x80): exit, write and set_thread_area; gs: thread-local storage (xrc_set_seg)
@@ -41,28 +42,71 @@ static const struct { const char *name; void (*fn)(XCtx *); } imports[] = {
 };
 #define NIMPORTS (sizeof imports / sizeof imports[0])
 
-/* ---- the dispatcher */
-static XFn translation_of(u32 a) {
-	unsigned lo = 0, hi = xrc_nfns;
-	while (lo < hi) {
-		unsigned m = (lo + hi) / 2;
-		if (xrc_fns[m].addr == a) return xrc_fns[m].fn;
-		if (xrc_fns[m].addr < a) lo = m + 1; else hi = m;
+/* ---- the dispatcher. Indirect calls (vtables, function pointers, callbacks) reach it whenever their call site's
+ * inline cache misses, so in a large program it is hot: a binary search of xrc_fns costs ~16 dependent loads, most
+ * of them cache misses (microseconds a call with 50,000 functions). Instead: an open-addressing hash table of xrc_fns,
+ * built once (at least twice as many slots as functions: ~1 probe), behind a small direct-mapped cache of the targets
+ * seen lately (the big table is megabytes, each entry on a cache line of its own). A miss looks its target up once and
+ * fills the site's cache: two entries (a polymorphic site's two classes) -- the old entry moves to the second. */
+typedef struct { u32 addr; XFn fn; } HEnt;
+static HEnt *htab;
+static u32 hmask;
+static inline u32 hhash(u32 a) { a ^= a >> 16; a *= 0x7feb352du; a ^= a >> 15; return a; }
+static void build_htab(void) {
+	u32 n = 64, i;
+	while (n < 2 * xrc_nfns) n *= 2;
+	htab = calloc(n, sizeof *htab);
+	if (!htab) die("no memory for the dispatch table (%u)", n);
+	hmask = n - 1;
+	for (i = 0; i < xrc_nfns; i++) {
+		u32 h = hhash(xrc_fns[i].addr) & hmask;
+		while (htab[h].addr) h = (h + 1) & hmask;
+		htab[h].addr = xrc_fns[i].addr;
+		htab[h].fn = xrc_fns[i].fn;
 	}
-	return 0;
 }
+static inline XFn hfind(u32 a) {
+	u32 h = hhash(a) & hmask;
+	for (;; h = (h + 1) & hmask) {
+		if (htab[h].addr == a) return htab[h].fn;
+		if (!htab[h].addr) return 0;
+	}
+}
+#define HOT_BITS 10
+static HEnt hot[1u << HOT_BITS]; /* (one guest thread here; a threaded runtime keeps the two fields from tearing) */
+static inline XFn translation_of(u32 a) {
+	HEnt *e = &hot[(a * 0x9e3779b1u) >> (32 - HOT_BITS)];
+	XFn f;
+	if (e->addr == a && a) return e->fn;
+	if ((f = hfind(a)) != 0) { e->addr = a; e->fn = f; }
+	return f;
+}
+/* an import's slot, or -1 */
+static inline int import_of(u32 t) { return t >= IMP_BASE && t < IMP_BASE + 16 * NIMPORTS && !(t & 15) ? (int)((t - IMP_BASE) / 16) : -1; }
 void xrc_dispatch(XCtx *c, u32 t) {
 	XFn f = translation_of(t);
+	int i;
 	if (f) { f(c); return; }
-	if (t >= IMP_BASE && t < IMP_BASE + 16 * NIMPORTS) { imports[(t - IMP_BASE) / 16].fn(c); return; }
+	if ((i = import_of(t)) >= 0) { imports[i].fn(c); return; }
 	die("a call to %08x: no function there", t);
 }
-/* an indirect call site's cache miss: run it, and cache a translation (imports are not cached) */
+/* an indirect call site's cache missed (xrc.h XCALL: its first entry): the second entry, else a lookup that refills */
 void xrc_dispatch_ic(XCtx *c, u32 t, XIc *ic) {
 	u32 ra = *(u32 *)(xrc_mem + c->esp);
-	XFn f = translation_of(t);
-	if (f) { ic->addr = t; ic->fn = f; ic->imp = 0; }
-	xrc_dispatch(c, t);
+	XFn f;
+	u32 imp = 0;
+	int i;
+	if (t == ic->addr2 && ic->fn2) { f = ic->fn2; imp = ic->imp2; }
+	else {
+		if ((f = translation_of(t)) == 0) {
+			if ((i = import_of(t)) < 0) die("a call to %08x: no function there", t);
+			f = imports[i].fn; imp = (u32)i + 1;
+		}
+		if (ic->fn) { ic->addr2 = ic->addr; ic->fn2 = ic->fn; ic->imp2 = ic->imp; }
+		ic->addr = t; ic->fn = f; ic->imp = imp;
+	}
+	if (imp) xrc_imp_enter(imp - 1);
+	f(c);
 	if (c->eip != ra) xrc_bad_return(c, t);
 }
 void xrc_imp_enter(u32 slot) { (void)slot; }
@@ -143,6 +187,7 @@ int main(int argc, char **argv) {
 	xrc_mem = mmap(0, (1ull << 32) + 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	if (xrc_mem == MAP_FAILED) die("no 4 GB of address space for guest memory (%u)", 0);
 	load(argv[1]);
+	build_htab();
 	/* the guest stack: 1 MB below 0xf0000000; argc = 0, and a return address nothing has (the entry never returns) */
 	static XCtx c;
 	c.esp = 0xf0000000u - 64;

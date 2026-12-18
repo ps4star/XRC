@@ -1,0 +1,20 @@
+# fast overrides that run no guest code: ADDR MASK -- MASK the xmm registers each reads or writes (hex; 0 when
+# left out). The XMASK call-site sync (xrc_xmask.odin) moves only those around a call to it. LEAFGEN leaves (ovr_simd.c):
+# their registers, from ~/scratch_night1205/xmfree/leafmask.py (every x0..x7 the leaf's body names). 2026-12-06
+00416140 1f  # leafgen leaf (ovr_simd.c)
+004164f0 ff  # leafgen leaf (ovr_simd.c)
+00416020 ff  # leafgen leaf (ovr_simd.c)
+0040b1e0 01  # leafgen leaf (ovr_simd.c)
+005a44e0 7f  # leafgen leaf (ovr_simd.c)
+004baf40 ff  # leafgen leaf (ovr_simd.c)
+00437270 07  # leafgen leaf (ovr_simd.c)
+00b654d0 3f  # leafgen leaf (ovr_simd.c)
+0093ba80 00  # leafgen leaf (ovr_simd.c)
+00402660 03  # leafgen leaf (ovr_simd.c)
+0044bcd0 00  # leafgen leaf (ovr_simd.c)
+004bb0b0 1f  # leafgen leaf (ovr_simd.c)
+00408210 00  # Matrix44::Transform (ovr_simd.c; scan_mask.py)
+0040acb0 00  # Matrix44::Mul (ovr_simd.c; scan_mask.py)
+00408320 ff  # leafgen leaf (writes every xmm)
+0040abc0 00  # ToARGB (ovr_simd.c; no xmm)
+0097a2d0 1f  # byte map blend (reads xmm0, writes xmm0-4)
