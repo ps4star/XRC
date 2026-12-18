@@ -60,6 +60,13 @@ x_fb_verify := false
 x_gdse_on := false
 x_gdse_fwd := false // (XRC_GDSE_FWD: a load forwarded from a slot's local reads no memory -- a store only such loads read sets its local only)
 x_gdse_poison := false // (XRC_GDSE_POISON=1, a test: a local-only store writes 0xdeadbeef to its memory -- a reader the liveness missed gets garbage)
+x_gdse_pp := false // (XRC_GDSE_PP: push r32 / pop r32 pairs through the slots (XRC_FWD_PP) where the push's memory is dead -- a pop forwarded from its local is no memory read)
+x_gdse_pp_inl := false // (XRC_GDSE_PP=2: only in inlined bodies -- short live ranges)
+@(thread_local)
+x_fwd_inl_body: bool // (an inline candidate's translation, xrc.odin)
+@(thread_local)
+x_pp_now: bool // (XRC_FWD_PP in the plan being made)
+x_gdse_retn := false // (XRC_GDSE_RETN: at `ret n` the n argument bytes are below the caller's esp -- dead like the frame; live from E+4+n)
 x_gdse_sub := false // (XRC_GDSE_SUB: byte / word mov stores too)
 x_gdse_xmm := false // (XRC_GDSE_XMM: movss / movd / movq / movsd / movaps / movups / movdqa / movdqu stores of an xmm register too)
 x_fwd_lo: u32 = 0
@@ -84,6 +91,12 @@ x_fwd_init :: proc() {
 	// slower, 0 mismatches -- also with XRC_GDSE_POISON=1 (0xdeadbeef into each such store's memory) in xmb and whole-game
 	// battle + field runs; bench battle 6.25 vs 6.24 ms, noise)
 	x_gdse_poison = os.get_env("XRC_GDSE_POISON", context.temp_allocator) == "1"
+	{
+		ppv := os.get_env("XRC_GDSE_PP", context.temp_allocator)
+		x_gdse_pp = x_gdse_fwd && (ppv == "1" || ppv == "2") // (it turns XRC_FWD_PP on, below)
+		x_gdse_pp_inl = x_gdse_pp && ppv == "2"
+	}
+	x_gdse_retn = on("XRC_GDSE_RETN", dfwd) && x_gdse_on // (default since 2026-12-18: +109 dead, +284 local-only stores; xmb x3 -0.18% pooled, 0 slower, 0 mismatches; verify + poisoned battle / field clean)
 	x_gdse_sub = on("XRC_GDSE_SUB", dfwd) && x_gdse_on // (default with XRC_GDSE since 2026-12-18: +1201 stores, xmb -1.83% over 37 changed fns, 26 faster / 3 slower, 0 mismatches; verify bat+field 0)
 	x_gdse_xmm = on("XRC_GDSE_XMM", dfwd) && x_gdse_on // (default with XRC_GDSE since 2026-12-18: xmb 0 mismatches, the 1 timed fn -2.5%; verify bat+field 0)
 	x_inl_fwd = on("XRC_INL_FWD", dfwd) && x_fwd_state == 1 // (default with XRC_FWD since 2026-12-17: xmb changed-code -0.15%, 0 mismatches)
@@ -95,6 +108,7 @@ x_fwd_init :: proc() {
 		x_fwd_ldalu = x_fwd_ldgen && os.get_env("XRC_FWD_LDGEN_ALU", context.temp_allocator) != "0" // (default since 2026-12-17: xmb -0.51% over 10 changed fns, 0 mismatches)
 	}
 	x_fwd_pp = on("XRC_FWD_PP", false) && x_fwd_state == 1
+	if x_gdse_pp {x_fwd_pp = true} // (XRC_GDSE_PP; =2: x_pp_now only in inline bodies, x_fwd_plan)
 	x_fwd_vec = on("XRC_FWD_VEC", dfwd) && x_fwd_state == 1 // (default since 2026-12-17: 0 mismatches over ~31k sites; xmb -0.42% over the 3 hot fns it touches)
 	x_fwd_fav = on("XRC_FWD_FAV", dfwd) && x_fwd_state == 1 // (default since 2026-12-17: xmb -4.48% over 37 changed fns, 0 mismatches)
 	x_fwd_sse = on("XRC_FWD_SSE", dfwd) && x_fwd_state == 1 // (default since 2026-12-17: xmb changed-code -12.5% over 53 fns, with XRC_INL_FWD -2.66%)
@@ -213,6 +227,7 @@ Fwd_Acc :: struct {
 }
 
 x_fwd_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32) -> (plan: Fwd_Plan, ok: bool) {
+	x_pp_now = x_fwd_pp && (!x_gdse_pp_inl || x_fwd_inl_body)
 	x_fwd_init()
 	if x_fwd_state != 1 && !x_dse_on && !x_fb_on {return}
 	if entry < x_fwd_lo || entry > x_fwd_hi {return}
@@ -402,7 +417,7 @@ x_fwd_plan :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32) -> (plan: Fw
 		case .INT, .INT3, .SYSENTER, .SYSCALL, .IRETD: a.kill_all = true
 		}
 		// XRC_FWD_PP: push r32 a keyed dword store of its slot, pop r32 a keyed read (xrc.odin PUSH / POP)
-		if x_fwd_pp && i.xop == .None && !i.p66 && nops == 1 && ops[0].kind == .REGISTER && x86.reg_class(ops[0].reg) == x86.REG_GPR32 && E[k].b != 2 {
+		if x_pp_now && i.xop == .None && !i.p66 && nops == 1 && ops[0].kind == .REGISTER && x86.reg_class(ops[0].reg) == x86.REG_GPR32 && E[k].b != 2 {
 			hw := x86.reg_hw(ops[0].reg)
 			if hw != 4 && hw != 5 {
 				if mn == .PUSH {a.kind, a.pos, a.sz, a.w, a.r, a.gen = 1, fwd_add(E[k], -4), 4, true, false, true}
@@ -913,6 +928,7 @@ x_gdse :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32, f: ^X_Stk_Fn, ac
 		if !seen[k] || plan.dse[k] || a.cp || a.via || a.kind != 1 || !a.w || i.xop != .None {continue}
 		sz: i32 = 0
 		if a.sz == 4 && i.inst.mnemonic == .MOV && mi_is0(i) && !i.p66 && i.inst.ops[0].size == 4 {sz = 4}
+		if sz == 0 && x_gdse_pp && x_pp_now && i.inst.mnemonic == .PUSH && a.sz == 4 && a.gen && plan.st[k] >= 0 {sz = 4} // (XRC_GDSE_PP)
 		if sz == 0 && x_gdse_sub && i.inst.mnemonic == .MOV && mi_is0(i) && (i.inst.ops[0].size == 1 || i.inst.ops[0].size == 2) && a.sz == i32(i.inst.ops[0].size) {sz = a.sz}
 		if sz == 0 && x_gdse_xmm && i.inst.operand_count == 2 && i.inst.ops[0].kind == .MEMORY && i.inst.ops[1].kind == .REGISTER && x86.reg_class(i.inst.ops[1].reg) == x86.REG_XMM {
 			osz := i32(i.inst.ops[0].size)
@@ -955,6 +971,7 @@ x_gdse :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32, f: ^X_Stk_Fn, ac
 		// memory operand through x_val alone (fwd_ldgen_ok's list) or a 16-byte load into an xmm register (xrc_fp.odin);
 		// other instructions with a planned local may still read memory: 48 xmb mismatches 2026-12-18 without this)
 		fwd_ld := x_gdse_fwd && len(plan.ld) > 0 && plan.ld[k] >= 0 && !a.w && (fwd_ldgen_ok(&ins[k]) || (a.vec && a.sz == 16 && ins[k].inst.ops[0].kind == .REGISTER))
+		if x_gdse_pp && x_pp_now && mn == .POP && len(plan.ld) > 0 && plan.ld[k] >= 0 && !i.p66 {fwd_ld = true} // (XRC_GDSE_PP: xrc.odin POP reads the local alone)
 		if a.kind == 1 && cidx[k] < 0 && !fwd_ld {
 			osz: i32 = -1
 			for q in 0 ..< int(i.inst.operand_count) {if i.inst.ops[q].kind == .MEMORY {osz = i32(i.inst.ops[q].size); break}}
@@ -963,6 +980,7 @@ x_gdse :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32, f: ^X_Stk_Fn, ac
 		#partial switch mn {
 		case .POP, .POPF, .POPFD:
 			nb: i32 = i.p66 ? 2 : 4
+			if fwd_ld {break}
 			if E[k].b == 2 {ALL[k] = true} else {mark(gm, cand[:], csz[:], E[k], nb, e_and, align)}
 		case .LEAVE:
 			if B[k].b == 2 {ALL[k] = true} else {mark(gm, cand[:], csz[:], B[k], 4, e_and, align)}
@@ -987,7 +1005,11 @@ x_gdse :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32, f: ^X_Stk_Fn, ac
 			} else if len(sc) == 0 {XALL[k] = true}
 		}
 		if out {
-			if E[k].b == 2 {XALL[k] = true} else {mark(EXIT[k * cw:][:cw], cand[:], csz[:], E[k], ABOVE, e_and, align)}
+			ep := E[k]
+			if x_gdse_retn && mn == .RET && i.inst.operand_count > 0 && i.inst.ops[0].kind == .IMMEDIATE && ep.b != 2 {
+				if nr := i32(i.inst.ops[0].immediate & 0xffff); nr > 0 && nr <= 0x400 {ep = fwd_add(ep, 4 + nr)} // (XRC_GDSE_RETN)
+			}
+			if ep.b == 2 {XALL[k] = true} else {mark(EXIT[k * cw:][:cw], cand[:], csz[:], ep, ABOVE, e_and, align)}
 		}
 	}
 	// backward to a fixed point: IN = ALL ? every slot : (OUT - this store's slot) | GEN; OUT = EXIT | the successors' IN

@@ -919,7 +919,10 @@ x_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins) {
 		if x_contains(v, "r_esp") {
 			pf(xl, "    {{ u32 _pv = (%s); r_esp -= %d; %s(r_esp) = _pv; }}", v, w, w == 2 ? "MX16" : "MX32")
 		} else {
-			if x_fwd_st_name != "" && w == 4 { // (XRC_FWD_PP)
+			if x_fwd_st_name != "" && w == 4 && x_fwd_st_only { // (XRC_GDSE_PP: its memory is dead)
+				if x_gdse_poison {pf(xl, "    r_esp -= 4; MX32(r_esp) = 0xdeadbeefu; %s = (%s); /* (XRC_GDSE_FWD: memory dead -- poisoned) */", x_fwd_st_name, v)
+				} else {pf(xl, "    r_esp -= 4; %s = (%s); /* (XRC_GDSE_FWD: memory dead) */", x_fwd_st_name, v)}
+			} else if x_fwd_st_name != "" && w == 4 { // (XRC_FWD_PP)
 				pf(xl, "    r_esp -= 4; MX32(r_esp) = (%s = (%s));", x_fwd_st_name, v)
 			} else {
 				pf(xl, "    r_esp -= %d; %s(r_esp) = (%s);", w, w == 2 ? "MX16" : "MX32", v)
@@ -1517,7 +1520,9 @@ x_inline_one :: proc(idx: int) {
 			free_all(context.temp_allocator)
 			if pbad == 0 && np > limit {return}
 		}
-		xl := x_translate(a, funcs[a], nofwd = !x_inl_fwd) // (XRC_FWD locals in an inline body only with XRC_INL_FWD: declared in its block)
+		x_fwd_inl_body = true
+		xl := x_translate(a, funcs[a], nofwd = !x_inl_fwd)
+		x_fwd_inl_body = false // (XRC_FWD locals in an inline body only with XRC_INL_FWD: declared in its block)
 		ok := xl.ok && (xl.nins <= maxn || (a in hotl && xl.nins <= hotmax)) && !xl.uses_fp && !xl.uses_mm && !xl.fret
 		body := strings.to_string(xl.b)
 		if ok {for w in BAD {if x_contains(body, w) {ok = false; break}}}
