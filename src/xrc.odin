@@ -427,7 +427,13 @@ x_store :: proc(op: x86.Operand, v: string, ea: string) -> string {
 	#partial switch op.kind {
 	case .REGISTER: return x_reg_write(op.reg, v)
 	case .MEMORY:
-		if x_fwd_st_name != "" && op.size == 4 {return fmt.tprintf("M32(%s) = (%s = (%s));", ea, x_fwd_st_name, v)}
+		if x_fwd_st_name != "" && op.size == 4 {
+			if x_fwd_st_only {
+				if x_gdse_poison {return fmt.tprintf("M32(%s) = 0xdeadbeefu; %s = (%s); /* (XRC_GDSE_FWD: memory dead -- poisoned) */", ea, x_fwd_st_name, v)}
+				return fmt.tprintf("%s = (%s); /* (XRC_GDSE_FWD: memory dead) */", x_fwd_st_name, v)
+			}
+			return fmt.tprintf("M32(%s) = (%s = (%s));", ea, x_fwd_st_name, v)
+		}
 		return fmt.tprintf("%s(%s) = (%s);", msz(op.size), ea, v)
 	}
 	return "/*store?*/;"
@@ -2046,7 +2052,7 @@ x_translate :: proc(a: u32, size: u32, exclude: map[i32]bool = nil, nofl := fals
 		x_fwd_ld_name, x_fwd_st_name, x_fwd_ls_name, x_fb_expr = "", "", "", ""
 		if xl.fwd_on && len(xl.fwd.ld) > 0 {
 			if s := xl.fwd.ld[k]; s >= 0 {x_fwd_ld_name, x_fwd_ld_addr = xl.fwd.names[s], i.addr}
-			if s := xl.fwd.st[k]; s >= 0 {x_fwd_st_name = xl.fwd.names[s]}
+			if s := xl.fwd.st[k]; s >= 0 {x_fwd_st_name = xl.fwd.names[s]; x_fwd_st_only = len(xl.fwd.sto) > 0 && xl.fwd.sto[k]}
 			if len(xl.fwd.ls) > 0 {if s := xl.fwd.ls[k]; s >= 0 {x_fwd_ls_name = xl.fwd.names[s]}}
 		}
 		if xl.fwd_on && x_fb_on && len(xl.fwd.base) > 0 {
@@ -2064,6 +2070,7 @@ x_translate :: proc(a: u32, size: u32, exclude: map[i32]bool = nil, nofl := fals
 		}
 		if xl.fwd_on && x_fb_on && xl.fwd.ea1_used && len(xl.fwd.align_at) > 0 && xl.fwd.align_at[k] {pf(&xl, "    x_ea1 = r_esp;")}
 		x_fwd_ld_name, x_fwd_st_name, x_fwd_ls_name, x_fb_expr = "", "", "", ""
+		x_fwd_st_only = false
 		if x_bad_reg && xl.ok {fail(&xl, "register")}
 		if xl.fl_on && x_fl_verify() && xl.fl_cls[k].known && !xl.fl_cls[k].setter && xl.fl_cls[k].cc < 0 {
 			pf(&xl, "    p_op = cc_op; p_sz = cc_sz; p_a = cc_a; p_b = cc_b; p_r = cc_r; p_cf = cf;")

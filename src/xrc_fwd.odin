@@ -58,6 +58,8 @@ x_fb_verify := false
 // (x_gdse below). Only frames whose address never escapes, without SEH / C++ EH (fs: accesses, the CRT's frame
 // helpers): no reader the CFG does not show.
 x_gdse_on := false
+x_gdse_fwd := false // (XRC_GDSE_FWD: a load forwarded from a slot's local reads no memory -- a store only such loads read sets its local only)
+x_gdse_poison := false // (XRC_GDSE_POISON=1, a test: a local-only store writes 0xdeadbeef to its memory -- a reader the liveness missed gets garbage)
 x_gdse_sub := false // (XRC_GDSE_SUB: byte / word mov stores too)
 x_gdse_xmm := false // (XRC_GDSE_XMM: movss / movd / movq / movsd / movaps / movups / movdqa / movdqu stores of an xmm register too)
 x_fwd_lo: u32 = 0
@@ -77,6 +79,11 @@ x_fwd_init :: proc() {
 	x_dse_on = on("XRC_DSE", dfwd)
 	x_fb_on = on("XRC_FRAME_BASE", dfwd)
 	x_gdse_on = on("XRC_GDSE", dfwd) && x_dse_on
+	x_gdse_fwd = on("XRC_GDSE_FWD", dfwd) && x_gdse_on && x_fwd_state == 1 && !x_fwd_verify // (not with XRC_FWD_VERIFY: it reads memory for forwarded loads)
+	// (default since 2026-12-18: 122,066 FF13 stores keep only their local; xmb -9.59% over 1190 changed fns, 879 faster / 48
+	// slower, 0 mismatches -- also with XRC_GDSE_POISON=1 (0xdeadbeef into each such store's memory) in xmb and whole-game
+	// battle + field runs; bench battle 6.25 vs 6.24 ms, noise)
+	x_gdse_poison = os.get_env("XRC_GDSE_POISON", context.temp_allocator) == "1"
 	x_gdse_sub = on("XRC_GDSE_SUB", dfwd) && x_gdse_on // (default with XRC_GDSE since 2026-12-18: +1201 stores, xmb -1.83% over 37 changed fns, 26 faster / 3 slower, 0 mismatches; verify bat+field 0)
 	x_gdse_xmm = on("XRC_GDSE_XMM", dfwd) && x_gdse_on // (default with XRC_GDSE since 2026-12-18: xmb 0 mismatches, the 1 timed fn -2.5%; verify bat+field 0)
 	x_inl_fwd = on("XRC_INL_FWD", dfwd) && x_fwd_state == 1 // (default with XRC_FWD since 2026-12-17: xmb changed-code -0.15%, 0 mismatches)
@@ -126,6 +133,8 @@ x_fwd_ld_name: string
 @(thread_local)
 x_fwd_st_name: string
 @(thread_local)
+x_fwd_st_only: bool // (XRC_GDSE_FWD: this store sets its local only -- its memory is dead)
+@(thread_local)
 x_fwd_ls_name: string // (XRC_FWD_LDGEN: this instruction's load also sets the slot's local)
 @(thread_local)
 x_fwd_ld_addr: u32
@@ -144,6 +153,7 @@ Fwd_Plan :: struct {
 	st:    []i32,   // per instruction: the slot its dword store also sets (-1: none)
 	ls:    []i32,   // per instruction: the slot its dword load also sets (XRC_FWD_LDGEN; -1: none)
 	dse:   []bool,  // per instruction: its store is dead (XRC_DSE)
+	sto:   []bool,  // per instruction: its store's memory is dead, its local is not (XRC_GDSE_FWD: the local only)
 	names: []string,
 	vec:   []bool,  // per slot: a 16-byte one (XRC_FWD_VEC: X128 local)
 	used:  []bool,
@@ -941,7 +951,11 @@ x_gdse :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32, f: ^X_Stk_Fn, ac
 		mn := i.inst.mnemonic
 		gm := GEN[k * cw:][:cw]
 		if a.kill_all || a.kind == 2 {ALL[k] = true}
-		if a.kind == 1 && cidx[k] < 0 {
+		// (XRC_GDSE_FWD: this read comes from the slot's local, not memory -- only where the emission is known to read the
+		// memory operand through x_val alone (fwd_ldgen_ok's list) or a 16-byte load into an xmm register (xrc_fp.odin);
+		// other instructions with a planned local may still read memory: 48 xmb mismatches 2026-12-18 without this)
+		fwd_ld := x_gdse_fwd && len(plan.ld) > 0 && plan.ld[k] >= 0 && !a.w && (fwd_ldgen_ok(&ins[k]) || (a.vec && a.sz == 16 && ins[k].inst.ops[0].kind == .REGISTER))
+		if a.kind == 1 && cidx[k] < 0 && !fwd_ld {
 			osz: i32 = -1
 			for q in 0 ..< int(i.inst.operand_count) {if i.inst.ops[q].kind == .MEMORY {osz = i32(i.inst.ops[q].size); break}}
 			if osz <= 0 || osz > 16 || a.pos.b == 2 {ALL[k] = true} else {mark(gm, cand[:], csz[:], a.pos, max(a.sz, osz), e_and, align)}
@@ -1017,6 +1031,11 @@ x_gdse :: proc(xl: ^Xlat, ins: []Rx_Ins, entry: u32, size: u32, f: ^X_Stk_Fn, ac
 			for w in 0 ..< cw {OUT[w] |= sm[w]}
 		}
 		if OUT[c >> 6] & (1 << u64(c & 63)) == 0 {
+			if x_gdse_fwd && plan.st[k] >= 0 {
+				if len(plan.sto) == 0 {plan.sto = make([]bool, n, ta)}
+				plan.sto[k] = true // (forwarded loads read its local)
+				continue
+			}
 			plan.dse[k] = true
 			plan.st[k] = -1
 		}

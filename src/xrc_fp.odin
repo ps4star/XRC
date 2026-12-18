@@ -941,8 +941,13 @@ sse_emit :: proc(xl: ^Xlat, ins: ^Rx_Ins, ops: []x86.Operand, ea: string, have_e
 		} else if is_x(ops[0]) && ops[1].kind == .MEMORY {
 			pf(xl, "    XLD(X[%d], %s);", xn(ops[0]), ea)
 		} else if ops[0].kind == .MEMORY && is_x(ops[1]) {
-			pf(xl, "    XST(%s, X[%d]);", ea, xn(ops[1]))
-			if x_fwd_st_name != "" && ops[0].size == 16 {pf(xl, " %s = X[%d];", x_fwd_st_name, xn(ops[1]))}
+			if x_fwd_st_only && x_fwd_st_name != "" && ops[0].size == 16 {
+				if x_gdse_poison {pf(xl, "    { X128 _p; _p.u[0] = _p.u[1] = _p.u[2] = _p.u[3] = 0xdeadbeefu; XST(%s, _p); }", ea)}
+				pf(xl, "    %s = X[%d]; /* (XRC_GDSE_FWD: memory dead) */", x_fwd_st_name, xn(ops[1]))
+			} else {
+				pf(xl, "    XST(%s, X[%d]);", ea, xn(ops[1]))
+				if x_fwd_st_name != "" && ops[0].size == 16 {pf(xl, " %s = X[%d];", x_fwd_st_name, xn(ops[1]))}
+			}
 		} else {return false}
 		return true
 	case .MOVLPS, .MOVLPD, .MOVHPS, .MOVHPD:
